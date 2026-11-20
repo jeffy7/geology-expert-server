@@ -743,13 +743,36 @@ router.get('/expertInfoBase/managerPage', async (req, res) => {
 // 7. 专家详情查看 GET /etbApi/expert-system/expertInfoBase/:id
 
 // 14. 获取回避企业单位列表 GET /etbApi/expert-system/expertInfoBase/allEntName
-router.get('/expertInfoBase/allEntName', (req, res) => {
-  const { name = '' } = req.query
-  const kw = String(name).trim()
-  if (!kw) {
-    res.json(successResponse(NATIVE_ENT_NAMES.slice(0, 50)))
-  } else {
-    res.json(successResponse(NATIVE_ENT_NAMES.filter(item => item.name.includes(kw))))
+router.get('/expertInfoBase/allEntName', async (req, res) => {
+  try {
+    const { name = '' } = req.query
+    const kw = String(name).trim()
+
+    // 整合预置企事业单位与数据库中已有单位，去重聚合
+    const entMap = new Map<string, { code?: string; name: string }>()
+    NATIVE_ENT_NAMES.forEach(item => {
+      if (item.name) entMap.set(item.name, item)
+    })
+
+    try {
+      const [rows] = await pool.query<RowDataPacket[]>(
+        "SELECT DISTINCT ent_name FROM expert_info_base WHERE ent_name IS NOT NULL AND ent_name != ''"
+      )
+      rows.forEach((r: any) => {
+        if (r.ent_name && !entMap.has(r.ent_name)) {
+          entMap.set(r.ent_name, { name: r.ent_name })
+        }
+      })
+    } catch (_) {}
+
+    const allList = Array.from(entMap.values())
+    if (!kw) {
+      res.json(successResponse(allList))
+    } else {
+      res.json(successResponse(allList.filter(item => item.name.includes(kw))))
+    }
+  } catch (error: any) {
+    res.json(successResponse(NATIVE_ENT_NAMES))
   }
 })
 
@@ -2300,7 +2323,7 @@ router.post('/expertInfoBase/getManualListByParam', async (req, res) => {
         e.phone as account 
       FROM expert_info_base e 
       WHERE ${whereClause} 
-      LIMIT 50`,
+      ORDER BY e.id ASC`,
       params
     )
     res.json(successResponse(rows))

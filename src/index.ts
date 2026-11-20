@@ -33,6 +33,7 @@ if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true })
 }
 app.use('/uploads', express.static(uploadDir))
+app.use(express.static(path.join(uploadDir, 'audio'))) // 支持盒子直接从根路径或 /uploads/audio 访问生成的音频文件
 
 // 静态资源与硬件调试控制台
 const publicDir = path.join(__dirname, '../public')

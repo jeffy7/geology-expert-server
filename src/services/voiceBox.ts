@@ -2,6 +2,7 @@ import net from 'net'
 import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
+import os from 'os'
 import { pool } from '../config/db'
 import type { RowDataPacket } from 'mysql2'
 
@@ -9,8 +10,25 @@ export interface ActiveCallMeta {
   callId: string
   phone: string
   extractRuleResultId?: number
-  audioUrl?: string   // 接通后播放的语音 URL（服务器生成的 TTS 音频）
+  audioFileName?: string // 接通后播放的语音文件名（默认为 expert_notice.wav）
+  audioUrl?: string      // 接通后播放的语音 URL（服务器生成的 TTS 音频）
   startTime: number
+}
+
+/**
+ * 自动获取与语音盒子通信的宿主机 IP (优先 192.168.2.* 网段)
+ */
+export function getBoxHostIp(): string {
+  if (process.env.LOCAL_IP) return process.env.LOCAL_IP
+  const ifaces = os.networkInterfaces()
+  for (const name of Object.keys(ifaces)) {
+    for (const f of ifaces[name] || []) {
+      if (f.family === 'IPv4' && !f.internal && f.address.startsWith('192.168.2.')) {
+        return f.address
+      }
+    }
+  }
+  return '192.168.2.1'
 }
 
 class VoiceBoxService {
@@ -454,7 +472,7 @@ class VoiceBoxService {
   /**
    * 发起拨号呼叫
    */
-  public async dial(phone: string, meta?: { extractRuleResultId?: number, callId?: string, audioUrl?: string }): Promise<{ success: boolean, callId: string, message: string }> {
+  public async dial(phone: string, meta?: { extractRuleResultId?: number, callId?: string, audioUrl?: string, audioFileName?: string }): Promise<{ success: boolean, callId: string, message: string }> {
     const cleanPhone = phone.replace(/^\+86/, '').trim()
     const callId = meta?.callId || `vb-${Date.now()}-${Math.floor(Math.random() * 10000)}`
 
@@ -470,13 +488,14 @@ class VoiceBoxService {
       callId,
       phone: cleanPhone,
       extractRuleResultId: meta?.extractRuleResultId,
+      audioFileName: meta?.audioFileName,
       audioUrl: meta?.audioUrl,
       startTime: Date.now()
     }
     this.currentCall = callMeta
     this.activeCalls.set(cleanPhone, callMeta)
 
-    console.log(`[VoiceBox-IoT] 📞 发起外呼: 手机号=${cleanPhone}, 设备号=${this.devicename}, callId=${callId}`)
+    console.log(`[VoiceBox-IoT] 📞 发起外呼: 手机号=${cleanPhone}, 设备号=${this.devicename}, 音频=${callMeta.audioFileName || 'expert_notice.wav'}, callId=${callId}`)
 
     // 1. 发起拨号呼叫
     const dialPayload = {
@@ -497,18 +516,16 @@ class VoiceBoxService {
   }
 
   /**
-   * 触发语音盒子将通知音频下载至盒子内部本地存储 (/mnt/webaudiodownload/)
-   * 按照原工程标准参数: url, content, devicename
-   */
-  /**
    * 触发语音盒子将通知音频下载至盒子内部存储 (/mnt/webaudiodownload/)
    * 对齐原工程两阶段确认机制: audiodownload (content传MD5) -> 延时 -> CheckAudioDownload
    */
-  public downloadNoticeAudio(customFileName = 'expert_notice.wav') {
-    const audioUrl = process.env.VOICEBOX_AUDIO_URL || 'http://192.168.2.1:8085/expert_notice.wav'
+  public downloadNoticeAudio(customFileName = 'expert_notice.wav', customUrl?: string, customMd5?: string) {
+    const port = process.env.PORT || 8080
+    const defaultHost = getBoxHostIp()
+    const audioUrl = customUrl || (process.env.VOICEBOX_AUDIO_URL ? process.env.VOICEBOX_AUDIO_URL.replace(/[^/]+$/, customFileName) : `http://${defaultHost}:${port}/uploads/audio/${customFileName}`)
     
     // 计算本地音频文件 MD5 (原厂硬件固件校验规则)
-    let md5 = '4424b72e4797d8cd5b14b95cc6614193'
+    let md5 = customMd5 || '4424b72e4797d8cd5b14b95cc6614193'
     try {
       const localFilePath = path.join(process.cwd(), 'uploads/audio', customFileName)
       if (fs.existsSync(localFilePath)) {
@@ -519,7 +536,7 @@ class VoiceBoxService {
       console.warn('[VoiceBox-IoT] 计算音频 MD5 异常:', e.message)
     }
 
-    console.log(`[VoiceBox-IoT] 📥 1. 下发盒子内部音频下载指令: url=${audioUrl}, content(MD5)=${md5}`)
+    console.log(`[VoiceBox-IoT] 📥 1. 下发盒子内部音频下载指令: file=${customFileName}, url=${audioUrl}, content(MD5)=${md5}`)
     this.sendWsJson({
       command: 'audiodownload',
       arguments: {
@@ -544,17 +561,18 @@ class VoiceBoxService {
 
   /**
    * 接通后播放通知语音
-   * 盒子在收到 audiodownload 后保存在 /mnt/webaudiodownload/，此处 content 必须传文件名
+   * 优先播放当前外呼的专属动态语音，若无则播放通用 expert_notice.wav
    */
   private playNoticeAudio() {
-    console.log(`[VoiceBox-IoT] 🔊 发送播音指令: PlayStartRecord_Multi, devicename=${this.devicename}, content=expert_notice.wav`)
+    const audioContent = this.currentCall?.audioFileName || 'expert_notice.wav'
+    console.log(`[VoiceBox-IoT] 🔊 发送播音指令: PlayStartRecord_Multi, devicename=${this.devicename}, content=${audioContent}`)
 
     // 下发 PlayStartRecord_Multi 指令 (原系统标准指令，content 仅传文件名)
     this.sendWsJson({
       command: 'PlayStartRecord_Multi',
       arguments: {
         devicename: this.devicename,
-        content: 'expert_notice.wav'
+        content: audioContent
       }
     })
   }

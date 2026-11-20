@@ -1,5 +1,6 @@
 import { pool } from '../config/db'
 import { voiceBoxService } from './voiceBox'
+import { ttsService } from './tts'
 import type { RowDataPacket } from 'mysql2'
 
 export interface QueueItem {
@@ -143,8 +144,32 @@ class NoticeQueueService {
       const ruleState = item.groupId === '1' ? 21 : 211
       await pool.query('UPDATE extract_rule SET extracting_state = ? WHERE id = ?', [ruleState, item.ruleId]).catch(() => {})
 
-      // 2. 发起硬件语音盒子拨号
-      const dialRes = await voiceBoxService.dial(item.phone, { extractRuleResultId: item.id })
+      // 2. 动态合成专家专属真实语音并下发盒子缓存
+      let audioFileName = 'expert_notice.wav'
+      try {
+        let pName = '矿产地质'
+        const [pRows] = await pool.query<RowDataPacket[]>(
+          `SELECT project_name FROM project WHERE CAST(id AS CHAR) = ?`,
+          [item.projectId]
+        )
+        if (pRows[0]?.project_name) pName = pRows[0].project_name
+
+        const customName = `notice_${item.id}.wav`
+        const speechText = `尊敬的${item.eiName}专家您好，内蒙古地质矿产评审中心邀请您参加${pName}项目评审。同意参加请按1，放弃请按0。`
+        console.log(`[NoticeQueue] 🎙 正在为专家 ${item.eiName} 动态生成专属语音: "${speechText}"`)
+        const ttsRes = await ttsService.generateVoice(speechText, customName)
+        if (ttsRes.success) {
+          audioFileName = customName
+          voiceBoxService.downloadNoticeAudio(audioFileName, undefined, ttsRes.md5)
+          // 等待 1.5 秒让盒子完成网络下载并落盘
+          await new Promise(r => setTimeout(r, 1500))
+        }
+      } catch (ttsErr: any) {
+        console.warn(`[NoticeQueue] 动态生成专属语音异常，自动启用兜底固定音频:`, ttsErr.message)
+      }
+
+      // 3. 发起硬件语音盒子拨号 (携带专属动态音频)
+      const dialRes = await voiceBoxService.dial(item.phone, { extractRuleResultId: item.id, audioFileName })
       const callId = dialRes.callId || `vb-${Date.now()}-${item.id}`
 
       // 记录本次外呼流水

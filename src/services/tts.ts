@@ -3,12 +3,15 @@ import util from 'util'
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
+import crypto from 'crypto'
 
 const execPromise = util.promisify(exec)
 
 export interface TtsResult {
   success: boolean
   filePath: string
+  fileName: string
+  md5: string
   isFallback?: boolean
   message: string
 }
@@ -35,7 +38,7 @@ export class TtsService {
 
   /**
    * 纯离线中文语音合成 (TTS)
-   * Mac 本地自适应: 系统原生 say (TingTing)
+   * Mac 本地自适应: 系统原生 say (Tingting) + ffmpeg 8000Hz 16-bit PCM 单声道
    * Linux 生产环境: 原生开源 ekho
    */
   public async generateVoice(text: string, customFileName?: string): Promise<TtsResult> {
@@ -47,22 +50,24 @@ export class TtsService {
       if (platform === 'darwin') {
         // macOS: 原生离线语音
         const tempAiff = path.join(os.tmpdir(), `tts-${Date.now()}.aiff`)
-        // 使用 macOS 内置 TingTing 发音人
-        await execPromise(`say -v "TingTing" "${text.replace(/"/g, '\\"')}" -o "${tempAiff}"`)
+        // 使用 macOS 内置 Tingting 中文发音人
+        await execPromise(`say -v "Tingting" "${text.replace(/"/g, '\\"')}" -o "${tempAiff}"`)
         
-        // 尝试用 ffmpeg 转成标准 8000Hz 单声道 wav（语音盒子标准格式）
+        // 用 ffmpeg 转成硬件语音盒子标准的 8000Hz 16-bit PCM 单声道 WAV
         try {
-          await execPromise(`ffmpeg -y -i "${tempAiff}" -ar 8000 -ac 1 "${finalWavPath}"`)
+          await execPromise(`ffmpeg -y -i "${tempAiff}" -ar 8000 -ac 1 -acodec pcm_s16le "${finalWavPath}"`)
           if (fs.existsSync(tempAiff)) fs.unlinkSync(tempAiff)
         } catch {
-          // 若本地未装 ffmpeg，直接拷贝 aiff
           fs.copyFileSync(tempAiff, finalWavPath)
           if (fs.existsSync(tempAiff)) fs.unlinkSync(tempAiff)
         }
 
+        const md5 = crypto.createHash('md5').update(fs.readFileSync(finalWavPath)).digest('hex')
         return {
           success: true,
           filePath: finalWavPath,
+          fileName: filename,
+          md5,
           message: 'macOS 原生离线语音合成成功'
         }
       } else {
@@ -71,27 +76,31 @@ export class TtsService {
         await execPromise(`ekho -v Mandarin "${text.replace(/"/g, '\\"')}" -o "${tempWav}"`)
 
         try {
-          await execPromise(`ffmpeg -y -i "${tempWav}" -ar 8000 -ac 1 "${finalWavPath}"`)
+          await execPromise(`ffmpeg -y -i "${tempWav}" -ar 8000 -ac 1 -acodec pcm_s16le "${finalWavPath}"`)
           if (fs.existsSync(tempWav)) fs.unlinkSync(tempWav)
         } catch {
           fs.copyFileSync(tempWav, finalWavPath)
           if (fs.existsSync(tempWav)) fs.unlinkSync(tempWav)
         }
 
+        const md5 = crypto.createHash('md5').update(fs.readFileSync(finalWavPath)).digest('hex')
         return {
           success: true,
           filePath: finalWavPath,
+          fileName: filename,
+          md5,
           message: 'Linux ekho 离线语音合成成功'
         }
       }
     } catch (err: any) {
       console.warn('[TTS] 离线生成异常，启用兜底音频:', err.message)
-      // 容错兜底：若系统未装引擎，写入空提示音频避免服务崩溃
       return {
         success: false,
         filePath: finalWavPath,
+        fileName: filename,
+        md5: '4424b72e4797d8cd5b14b95cc6614193',
         isFallback: true,
-        message: `TTS 引擎未安装或执行失败: ${err.message}`
+        message: `TTS 引擎执行异常: ${err.message}`
       }
     }
   }

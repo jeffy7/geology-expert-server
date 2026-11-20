@@ -106,10 +106,14 @@ class VoiceBoxService {
         if (str.includes('101 Switching Protocols')) {
           this.isHandshaked = true
           this.buffer = this.buffer.subarray(endIdx + 4)
-          console.log(`[VoiceBox-IoT] ✅ WebSocket 握手成功！开始初始化硬件设备...`)
+          console.log(`[VoiceBox-IoT] ✅ WebSocket 握手成功！正在清理旧连接并初始化设备...`)
 
-          // 下发设备开启指令
+          // 1. 关闭非当前旧连接，避免 DTMF 事件被旧客户端或历史进程截获
+          this.sendWsJson({ command: 'CloseOldWs' })
+
+          // 2. 下发设备开启指令 (1:1 对齐原工程 NettyChannelInboundHandlerAdapter)
           this.sendWsJson({ command: 'OpenDevice_Multi' })
+          this.sendWsJson({ command: 'GetConnectedState_Multi' })
 
           // 开启 30 秒心跳
           this.heartbeatTimer = setInterval(() => {
@@ -167,44 +171,70 @@ class VoiceBoxService {
       const data = JSON.parse(text)
       const msgType = data.type || ''
 
-      // 1. 设备初始化响应
-      if (msgType === 'CommandResponse' && data.data?.invoke_command === 'OpenDevice_Multi') {
+      // 0. 底层指令跟踪 (开启开发版后推送)
+      if (msgType === 'InstructionTrace') {
+        console.log(`[VoiceBox-IoT] 🔍 [Trace] ${data.message || ''}`)
+      }
+
+      // 1. 设备初始化响应 (原工程标准对齐：OpenDevice_Multi -> GetConnectedState_Multi)
+      if (msgType === 'CommandResponse' && (data.data?.invoke_command === 'OpenDevice_Multi' || data.data?.invoke_command === 'GetConnectedState_Multi')) {
         if (data.devicename) {
           this.devicename = data.devicename
         }
-        console.log(`[VoiceBox-IoT] 硬件就绪，设备号: ${this.devicename}, 状态: ${data.data?.state}`)
+        if (data.dynamicdata?.devicelist) {
+          const list = String(data.dynamicdata.devicelist).split(',')
+          if (list[0]) this.devicename = list[0].trim()
+        }
+        console.log(`[VoiceBox-IoT] 硬件就绪，设备号: ${this.devicename}, 状态: ${data.data?.state ?? 'OK'}`)
 
-        // 硬件就绪后，立即下发通知音频下载指令，确保 /mnt/webaudiodownload/expert_notice.wav 预先下载就绪
+        // 硬件就绪后，下发通知音频下载指令，确保 /mnt/webaudiodownload/expert_notice.wav 预先下载就绪
         this.downloadNoticeAudio()
         return
       }
 
       // 1.1 音频下载结果响应
       if (msgType === 'CommandResponse' && data.data?.invoke_command === 'audiodownload') {
-        console.log(`[VoiceBox-IoT] 📥 盒子音频下载状态回包: state=${data.data?.state}, message=${data.message || '下载成功'}`)
+        let dyn = data.dynamicdata || {}
+        if (typeof dyn === 'string') {
+          try { dyn = JSON.parse(dyn) } catch (_) {}
+        }
+        console.log(`[VoiceBox-IoT] 📥 盒子音频下载状态回包: state=${data.data?.state}, path=${dyn.path || ''}, message=${data.message || '下载成功'}`)
         return
       }
 
-      // 2. 捕获专家按键事件 (DTMF)
-      if (msgType === 'DTMF' || data.keypress || data.dynamicdata?.dtmf) {
-        const key = String(data.dynamicdata?.dtmf || data.dynamicdata?.keypress || data.keypress || '')
-        if (key && key !== 'E') {
-          console.log(`[VoiceBox-IoT] 🎯 捕获到专家手机按键: [ ${key} ]`)
-          this.handleKeypressCallback(key, data)
-          return
-        }
+      // 1.2 文件校验响应
+      if (msgType === 'CommandResponse' && data.data?.invoke_command === 'CheckAudioDownload') {
+        console.log(`[VoiceBox-IoT] 🔍 音频文件校验结果: state=${data.data?.state}, message=${data.message || ''}`)
+        return
+      }
+
+      // 2. 捕获专家按键事件 (DTMF) - 严密解析 dynamicdata（兼容 JSON 字符串与嵌套对象，对齐 voice_box_tester.html）
+      let dynData = data.dynamicdata || {}
+      if (typeof dynData === 'string') {
+        try { dynData = JSON.parse(dynData) } catch (_) {}
+      }
+      const rawKey = dynData?.dtmf || dynData?.keypress || data.keypress || data.dtmf || (data.data && (data.data.dtmf || data.data.keypress))
+      const key = rawKey !== undefined && rawKey !== null ? String(rawKey).trim() : ''
+
+      if ((msgType === 'DTMF' || key) && key && key !== 'E') {
+        console.log(`[VoiceBox-IoT] 🎯 捕获到专家手机按键: [ ${key} ]`)
+        this.handleKeypressCallback(key, data)
+        return
       }
 
       // 3. 通话实时状态事件
       if (msgType === 'RealTimeState') {
-        const dynamicdata = data.dynamicdata || {}
+        let dynamicdata = data.dynamicdata || {}
+        if (typeof dynamicdata === 'string') {
+          try { dynamicdata = JSON.parse(dynamicdata) } catch (_) {}
+        }
         const realtimestate = String(dynamicdata.realtimestate || dynamicdata.state || '').toLowerCase()
         const stateMsg = String(data.message || dynamicdata.message || '')
         console.log(`[VoiceBox-IoT] 📞 通话状态事件: realtimestate=${realtimestate}, message=${stateMsg}, raw=${JSON.stringify(dynamicdata)}`)
 
-        // 呼出中：按原厂规范下发 closeheadsettochannel_Multi 切换信道（启用硬件 DTMF 按键检测）
+        // 呼出中：按原厂规范下发 closeheadsettochannel_Multi 切断耳机麦克风送音，防止底噪干扰 DTMF 解调
         if (realtimestate === 'outgoing') {
-          console.log(`[VoiceBox-IoT] 🔌 正在下发 closeheadsettochannel_Multi 切换音频通道（启用 DTMF 采样）...`)
+          console.log(`[VoiceBox-IoT] 🔌 正在下发 closeheadsettochannel_Multi 切换音频通道（净化信道，启用 DTMF 硬件采样）...`)
           this.sendWsJson({
             command: 'closeheadsettochannel_Multi',
             arguments: { devicename: this.devicename }
@@ -267,12 +297,18 @@ class VoiceBoxService {
         return
       }
 
-      // 4. 放音状态事件 (PlayState) 播完后保持静音监听按键（对齐逆向原厂工程，严禁下发 openheadset/openchannel 干扰解调）
+      // 4. 放音状态事件 (PlayState) 播完后保持静音监听按键（对齐逆向原厂工程，保持静默监听 DTMF）
       if (msgType === 'PlayState') {
-        const dyn = typeof data.dynamicdata === 'string' ? JSON.parse(data.dynamicdata || '{}') : (data.dynamicdata || {})
+        let dyn = data.dynamicdata || {}
+        if (typeof dyn === 'string') {
+          try { dyn = JSON.parse(dyn) } catch (_) {}
+        }
         const isPlaying = String(dyn.isplaying) === 'true'
-        if (!isPlaying) {
-          console.log(`[VoiceBox-IoT] ⏹ 语音播放完毕，保持信道静默等待专家手机按键...`)
+        const filename = dyn.filename || ''
+        if (isPlaying) {
+          console.log(`[VoiceBox-IoT] ▶️ 语音文件 [ ${filename} ] 正在远端播放中...`)
+        } else {
+          console.log(`[VoiceBox-IoT] ⏹ 语音文件 [ ${filename} ] 播放完毕！保持信道静默等待专家手机按键...`)
         }
         return
       }
@@ -295,10 +331,12 @@ class VoiceBoxService {
 
     let call = this.currentCall
     if (!call) {
-      console.warn('[VoiceBox-IoT] 收到按键回调，尝试匹配最近通知中的抽取记录...')
+      console.warn('[VoiceBox-IoT] 收到按键回调，尝试匹配最近通知中的抽取/补抽记录...')
       try {
         const [latest] = await pool.query<RowDataPacket[]>(
-          `SELECT id, ei_phone FROM extract_rule_result WHERE notice_state = 1 ORDER BY last_update_time DESC, id DESC LIMIT 1`
+          `SELECT id, ei_phone, project_id, rule_id FROM extract_rule_result 
+           WHERE notice_state = 1 AND participate_state IS NULL 
+           ORDER BY last_update_time DESC, id DESC LIMIT 1`
         )
         if (latest && latest[0]) {
           call = {
@@ -330,7 +368,7 @@ class VoiceBoxService {
       if (call.extractRuleResultId && participateState !== null) {
         await pool.query(
           `UPDATE extract_rule_result 
-           SET participate_state = ?, notice_state = 2, confirm_date = NOW() 
+           SET participate_state = ?, notice_state = 2, confirm_date = NOW(), last_update_time = NOW() 
            WHERE id = ?`,
           [participateState, call.extractRuleResultId]
         )
@@ -350,13 +388,22 @@ class VoiceBoxService {
         }
       }
 
-      // 2. 更新通知流水表 notice_expert_callback
-      await pool.query(
+      // 2. 更新通知流水表 notice_expert_callback (支持通过 callId 或 extractRuleResultId 兜底更新)
+      const [updateCbRes]: any = await pool.query(
         `UPDATE notice_expert_callback
          SET voicekey_callback = ?, remark = ?, last_update_time = NOW()
          WHERE call_id = ?`,
         [JSON.stringify({ keypress: cleanKey, raw }), remark, call.callId]
       )
+      if (updateCbRes && updateCbRes.affectedRows === 0 && call.extractRuleResultId) {
+        await pool.query(
+          `UPDATE notice_expert_callback
+           SET voicekey_callback = ?, remark = ?, last_update_time = NOW()
+           WHERE extrace_rule_result_id = ?
+           ORDER BY id DESC LIMIT 1`,
+          [JSON.stringify({ keypress: cleanKey, raw }), remark, call.extractRuleResultId]
+        ).catch(() => {})
+      }
 
       console.log(`[VoiceBox-IoT] ✅ 数据库流水更新完毕: callId=${call.callId}, 结果=${remark}`)
 

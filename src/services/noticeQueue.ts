@@ -34,13 +34,24 @@ class NoticeQueueService {
   }
 
   /**
-   * 启动某项目特定分组的排队外呼 (一键点击后全自动顺呼)
+   * 启动某项目特定分组的排队外呼 (一键点击后全自动顺呼，支持初次抽取与补抽轮次)
    */
   public async startQueue(projectId: string | number, ruleId: string | number, groupId: string = '1') {
     const pId = String(projectId)
     const rId = String(ruleId)
 
-    // 1. 查询该分组下所有未明确答复同意的专家 (必须使用字符串比对 Snowflake ID 规避精度截断)
+    // 1. 查询待外呼专家：若提供了 ruleId，精准匹配该规则（初次抽取或补抽轮次）下的专家；若未提供则匹配项目
+    let whereRule = ''
+    const params: any[] = []
+
+    if (rId && rId !== 'undefined' && rId !== 'null' && rId !== '') {
+      whereRule = `(CAST(r.rule_id AS CHAR) = ? OR CAST(r.sext_rule_id AS CHAR) = ?)`
+      params.push(rId, rId)
+    } else {
+      whereRule = `CAST(r.project_id AS CHAR) = ?`
+      params.push(pId)
+    }
+
     let querySql = `
       SELECT r.id, r.project_id, r.rule_id, r.ei_id, r.ei_name, COALESCE(b.phone, r.ei_phone) as ei_phone, 
              IF(r.condition_key LIKE '%leader%' OR r.condition_key LIKE '%Leader%', '1', '2') as groupId,
@@ -52,18 +63,18 @@ class NoticeQueueService {
         SELECT extrace_rule_result_id, MAX(retry_num) as retry_num
         FROM notice_expert_callback GROUP BY extrace_rule_result_id
       ) c ON r.id = c.extrace_rule_result_id
-      WHERE (r.project_id = ? OR r.rule_id = ?) 
+      WHERE ${whereRule}
         AND r.participate_state IS NULL
         AND (r.avoidance_flag IS NULL OR r.avoidance_flag = 0)
     `
     if (groupId === '1' || groupId.includes('leader')) {
       querySql += ` AND (r.condition_key LIKE '%leader%' OR r.condition_key LIKE '%Leader%')`
-    } else {
+    } else if (groupId === '2' || groupId.includes('member') || groupId.includes('crew')) {
       querySql += ` AND (r.condition_key NOT LIKE '%leader%' AND r.condition_key NOT LIKE '%Leader%')`
     }
     querySql += ` ORDER BY r.id ASC`
 
-    const [rows] = await pool.query<RowDataPacket[]>(querySql, [pId, rId])
+    const [rows] = await pool.query<RowDataPacket[]>(querySql, params)
     if (!rows || rows.length === 0) {
       return { success: false, message: '未找到待外呼的候选专家记录（或已全员确认参会）' }
     }
@@ -194,7 +205,7 @@ class NoticeQueueService {
   }
 
   /**
-   * 核查该组是否满足目标人数，驱动状态流转或补抽
+   * 核查该组是否满足目标人数，驱动状态流转或补抽 (支持初次抽取与补抽轮次联动)
    */
   public async checkGroupCompletion(projectId: string | number, ruleId: string | number, groupId: string) {
     try {
@@ -202,27 +213,46 @@ class NoticeQueueService {
       const rId = String(ruleId)
       console.log(`[NoticeQueue] 🔍 正在执行组完成度核查: projectId=${pId}, ruleId=${rId}, groupId=${groupId}`)
 
-      // 1. 读取规则条件中的真实目标人数 (以数据库实际设定为准，杜绝硬编码)
+      // 0. 判断当前规则类型：初次抽取 (event_type = 1) 还是补抽规则 (event_type = 2)
+      const [curRuleRows] = await pool.query<RowDataPacket[]>(
+        `SELECT id, project_id, event_type FROM extract_rule WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+        [rId]
+      )
+      const isSupplement = Number(curRuleRows[0]?.event_type) === 2
+
+      // 1. 读取规则条件中的真实目标人数 (优先读条件表，若为补抽规则则继承项目抽取快照，杜绝硬编码)
       let leaderNum = 1
       let memberNum = 1
       const [condRows] = await pool.query<RowDataPacket[]>(
         `SELECT 
           COALESCE(SUM(CASE WHEN condition_key LIKE '%leader%' OR condition_key LIKE '%Leader%' THEN extract_num ELSE 0 END), 0) as leaderTarget,
           COALESCE(SUM(CASE WHEN condition_key NOT LIKE '%leader%' AND condition_key NOT LIKE '%Leader%' THEN extract_num ELSE 0 END), 0) as memberTarget
-         FROM extract_rule_condition WHERE rule_id = ?`,
+         FROM extract_rule_condition WHERE CAST(rule_id AS CHAR) = ?`,
         [rId]
       )
       if (condRows[0] && (Number(condRows[0].leaderTarget) > 0 || Number(condRows[0].memberTarget) > 0)) {
         if (Number(condRows[0].leaderTarget) > 0) leaderNum = Number(condRows[0].leaderTarget)
         if (Number(condRows[0].memberTarget) > 0) memberNum = Number(condRows[0].memberTarget)
       } else {
+        // 补抽规则或无独立条件表时，从同项目历史抽取快照获取整体设定
         const [snaps] = await pool.query<RowDataPacket[]>(
-          `SELECT rule_snapshot FROM extract_rule_apply_snapshot WHERE rule_id = ? ORDER BY id DESC LIMIT 1`,
-          [rId]
+          `SELECT rule_snapshot FROM extract_rule_snapshot 
+           WHERE CAST(project_id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ? 
+           ORDER BY id DESC LIMIT 1`,
+          [pId, rId]
         )
-        if (snaps[0]?.rule_snapshot) {
+        const snapRow = snaps[0]?.rule_snapshot ? snaps[0] : (
+          await pool.query<RowDataPacket[]>(
+            `SELECT rule_snapshot FROM extract_rule_apply_snapshot 
+             WHERE CAST(project_id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ? 
+             ORDER BY id DESC LIMIT 1`,
+            [pId, rId]
+          )
+        )[0]?.[0]
+
+        if (snapRow?.rule_snapshot) {
           try {
-            const parsed = typeof snaps[0].rule_snapshot === 'string' ? JSON.parse(snaps[0].rule_snapshot) : snaps[0].rule_snapshot
+            const parsed = typeof snapRow.rule_snapshot === 'string' ? JSON.parse(snapRow.rule_snapshot) : snapRow.rule_snapshot
             if (parsed.leaderNum) leaderNum = Number(parsed.leaderNum)
             if (parsed.memberNum) memberNum = Number(parsed.memberNum)
             else if (parsed.totalExpertNum) memberNum = Number(parsed.totalExpertNum) - leaderNum
@@ -230,49 +260,87 @@ class NoticeQueueService {
         }
       }
 
-      // 2. 查询当前已确认人数 (participate_state = 1)
+      // 2. 统计本项目当前未回避且已确认同意参会的有效专家总数 (必须严密添加 avoidance_flag = 0 排除已回避专家)
       const [leaderRows] = await pool.query<RowDataPacket[]>(
         `SELECT COUNT(*) as cnt FROM extract_rule_result 
-         WHERE (project_id = ? OR rule_id = ?) AND (condition_key LIKE '%leader%' OR condition_key LIKE '%Leader%') AND participate_state = 1`,
-        [pId, rId]
+         WHERE CAST(project_id AS CHAR) = ? 
+           AND (condition_key LIKE '%leader%' OR condition_key LIKE '%Leader%') 
+           AND participate_state = 1 
+           AND COALESCE(avoidance_flag, 0) = 0`,
+        [pId]
       )
       const confirmedLeader = Number(leaderRows[0]?.cnt || 0)
 
       const [memberRows] = await pool.query<RowDataPacket[]>(
         `SELECT COUNT(*) as cnt FROM extract_rule_result 
-         WHERE (project_id = ? OR rule_id = ?) AND (condition_key NOT LIKE '%leader%' AND condition_key NOT LIKE '%Leader%') AND participate_state = 1`,
-        [pId, rId]
+         WHERE CAST(project_id AS CHAR) = ? 
+           AND (condition_key NOT LIKE '%leader%' AND condition_key NOT LIKE '%Leader%') 
+           AND participate_state = 1 
+           AND COALESCE(avoidance_flag, 0) = 0`,
+        [pId]
       )
       const confirmedMember = Number(memberRows[0]?.cnt || 0)
 
-      console.log(`[NoticeQueue] 📊 核查统计: 组长目标=${leaderNum}, 已同意=${confirmedLeader} | 组员目标=${memberNum}, 已同意=${confirmedMember}`)
+      console.log(`[NoticeQueue] 📊 全项目有效专家统计: 组长目标=${leaderNum}, 当前已同意=${confirmedLeader} | 组员目标=${memberNum}, 当前已同意=${confirmedMember}`)
 
       const isLeaderSatisfied = confirmedLeader >= leaderNum
       const isMemberSatisfied = confirmedMember >= memberNum
 
-      if (groupId === '1') {
-        if (isLeaderSatisfied) {
-          console.log(`[NoticeQueue] ✅ 评审组长已确认同意参会！状态流转为 23 (LEADER_EXTRACTING_NOTICE_DONE_AND_SATISFIED)`)
-          await pool.query(`UPDATE extract_rule SET extracting_state = 23 WHERE CAST(id AS CHAR) = ? OR id = ?`, [rId, rId]).catch(() => {})
-        } else {
-          console.warn(`[NoticeQueue] ⚠️ 评审组长通知完毕但不满足！状态流转为 24 (LEADER_EXTRACTING_NOTICE_DONE_BUT_NOT_SATISFIED)`)
-          await pool.query(`UPDATE extract_rule SET extracting_state = 24 WHERE CAST(id AS CHAR) = ? OR id = ?`, [rId, rId]).catch(() => {})
+      // 3. 针对当前规则的分组状态流转
+      if (isSupplement) {
+        // 补抽规则：核查本次补抽抽出的专家响应情况
+        const [curSuppRows] = await pool.query<RowDataPacket[]>(
+          `SELECT participate_state FROM extract_rule_result 
+           WHERE (CAST(rule_id AS CHAR) = ? OR CAST(sext_rule_id AS CHAR) = ?) 
+             AND COALESCE(avoidance_flag, 0) = 0`,
+          [rId, rId]
+        )
+        const hasPending = curSuppRows.some(r => r.participate_state === null || r.participate_state === undefined)
+        const hasAgreed = curSuppRows.some(r => Number(r.participate_state) === 1)
+
+        if (!hasPending) {
+          if (hasAgreed) {
+            console.log(`[NoticeQueue] 🎉 补抽专家已同意参会！补抽规则 (${rId}) 流转为已完成 (extract_state = 2)`)
+            const nextExtracting = (groupId === '1' || groupId.includes('leader')) ? 23 : 231
+            await pool.query(
+              `UPDATE extract_rule SET extract_state = 2, extracting_state = ?, complete_extract_time = NOW() WHERE CAST(id AS CHAR) = ?`,
+              [nextExtracting, rId]
+            ).catch(() => {})
+          } else {
+            console.warn(`[NoticeQueue] ⚠️ 补抽专家已明确拒绝或超时，补抽规则 (${rId}) 标记为未满足`)
+            const nextExtracting = (groupId === '1' || groupId.includes('leader')) ? 24 : 241
+            await pool.query(
+              `UPDATE extract_rule SET extracting_state = ? WHERE CAST(id AS CHAR) = ?`,
+              [nextExtracting, rId]
+            ).catch(() => {})
+          }
         }
       } else {
-        if (isMemberSatisfied) {
-          console.log(`[NoticeQueue] ✅ 评审组员已全额同意参会！状态流转为 231 (CREW_EXTRACTING_NOTICE_DONE_AND_SATISFIED)`)
-          await pool.query(`UPDATE extract_rule SET extracting_state = 231 WHERE CAST(id AS CHAR) = ? OR id = ?`, [rId, rId]).catch(() => {})
+        // 初次抽取规则：常规组长与组员状态流转
+        if (groupId === '1' || groupId.includes('leader')) {
+          if (isLeaderSatisfied) {
+            console.log(`[NoticeQueue] ✅ 评审组长已确认同意参会！状态流转为 23 (LEADER_EXTRACTING_NOTICE_DONE_AND_SATISFIED)`)
+            await pool.query(`UPDATE extract_rule SET extracting_state = 23 WHERE CAST(id AS CHAR) = ?`, [rId]).catch(() => {})
+          } else {
+            console.warn(`[NoticeQueue] ⚠️ 评审组长通知完毕但不满足！状态流转为 24 (LEADER_EXTRACTING_NOTICE_DONE_BUT_NOT_SATISFIED)`)
+            await pool.query(`UPDATE extract_rule SET extracting_state = 24 WHERE CAST(id AS CHAR) = ?`, [rId]).catch(() => {})
+          }
         } else {
-          console.warn(`[NoticeQueue] ⚠️ 评审组员通知完毕但不满足！缺额 ${memberNum - confirmedMember} 人，状态流转为 241 (CREW_EXTRACTING_NOTICE_DONE_BUT_NOT_SATISFIED)`)
-          await pool.query(`UPDATE extract_rule SET extracting_state = 241 WHERE CAST(id AS CHAR) = ? OR id = ?`, [rId, rId]).catch(() => {})
+          if (isMemberSatisfied) {
+            console.log(`[NoticeQueue] ✅ 评审组员已全额同意参会！状态流转为 231 (CREW_EXTRACTING_NOTICE_DONE_AND_SATISFIED)`)
+            await pool.query(`UPDATE extract_rule SET extracting_state = 231 WHERE CAST(id AS CHAR) = ?`, [rId]).catch(() => {})
+          } else {
+            console.warn(`[NoticeQueue] ⚠️ 评审组员通知完毕但不满足！缺额 ${memberNum - confirmedMember} 人，状态流转为 241 (CREW_EXTRACTING_NOTICE_DONE_BUT_NOT_SATISFIED)`)
+            await pool.query(`UPDATE extract_rule SET extracting_state = 241 WHERE CAST(id AS CHAR) = ?`, [rId]).catch(() => {})
+          }
         }
       }
 
-      // 只要组长和组员同时全部达到目标人数，项目即刻圆满完成抽取！
+      // 4. 只要全项目组长和组员同时全部达到目标人数，项目即刻圆满完成抽取！
       if (isLeaderSatisfied && isMemberSatisfied) {
         console.log(`[NoticeQueue] 🏆 全项目专家确认完毕(组长=${confirmedLeader}/${leaderNum}, 组员=${confirmedMember}/${memberNum})，抽取圆满成功！更新 extract_state = 2`)
-        await pool.query(`UPDATE extract_rule SET extract_state = 2, complete_extract_time = NOW() WHERE CAST(id AS CHAR) = ? OR id = ?`, [rId, rId])
-        await pool.query(`UPDATE project SET extract_state = 2 WHERE CAST(id AS CHAR) = ? OR id = ?`, [pId, pId])
+        await pool.query(`UPDATE extract_rule SET extract_state = 2, complete_extract_time = NOW() WHERE CAST(project_id AS CHAR) = ?`, [pId])
+        await pool.query(`UPDATE project SET extract_state = 2 WHERE CAST(id AS CHAR) = ?`, [pId])
       }
     } catch (e: any) {
       console.error('[NoticeQueue] 组完成度核查异常:', e.message)

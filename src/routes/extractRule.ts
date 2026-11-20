@@ -3,6 +3,7 @@ import { pool } from '../config/db'
 import { successResponse, errorResponse } from '../types'
 import { sendTtsVoice } from '../services/vms'
 import { voiceBoxService } from '../services/voiceBox'
+import { noticeQueueService } from '../services/noticeQueue'
 import { NATIVE_MAJOR_TREE, NATIVE_AREA_TREE } from '../constants/nativeDictionaries'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
 
@@ -218,6 +219,7 @@ router.get('/extractRule/getRuleInfo', async (req, res) => {
           ? JSON.parse(snapshots[0].rule_snapshot)
           : snapshots[0].rule_snapshot
 
+        const avoidUnitsVal = snap.avoidUnits || snap.avoidCompanies || []
         return res.json(successResponse({
           projectId: rule.projectId,
           ruleId: rule.id,
@@ -225,7 +227,9 @@ router.get('/extractRule/getRuleInfo', async (req, res) => {
           projectNo: rule.project_no,
           auditState: rule.audit_state,
           extractState: rule.extract_state,
-          ...snap
+          ...snap,
+          avoidUnits: avoidUnitsVal,
+          avoidCompanies: avoidUnitsVal
         }))
       } catch (_) {}
     }
@@ -437,6 +441,7 @@ router.post('/extractRule/save', async (req, res) => {
       maxExtractCount: finalMaxExtract,
       conditionText,
       avoidUnits,
+      avoidCompanies: avoidUnits,
       avoidExpertIds,
       avoidExperts,
       manualLeader,
@@ -613,6 +618,7 @@ router.post('/extractRule/submitAudit', async (req, res) => {
       maxExtractCount: finalMaxExtract,
       conditionText,
       avoidUnits,
+      avoidCompanies: avoidUnits,
       avoidExpertIds,
       avoidExperts,
       manualLeader,
@@ -1030,7 +1036,7 @@ router.post('/extractActive/extract', handleCoreExtract)
 router.post('/extractActive/startExtract', handleCoreExtract)
 router.post('/extractRule/extract', handleCoreExtract)
 
-// 专家外呼通知快捷触发 POST /extractActive/sendNotice
+// 专家外呼通知快捷触发 POST /extractActive/sendNotice (补抽页面与抽取页面统一接入硬件语音盒子顺呼队列)
 router.post('/extractActive/sendNotice', async (req, res) => {
   try {
     const { projectId, ruleId, groupId = '' } = req.body || req.query || {}
@@ -1045,55 +1051,30 @@ router.post('/extractActive/sendNotice', async (req, res) => {
       if (rRows[0]?.projectId) pId = rRows[0].projectId
     }
 
-    // 筛选待通知专家（未通知 notice_state = 0 或 NULL，且未回避）
-    let whereClause = `WHERE (r.notice_state = 0 OR r.notice_state IS NULL) AND COALESCE(r.avoidance_flag, 0) = 0`
-    const params: any[] = []
-
-    if (targetRuleId) {
-      whereClause += ` AND CAST(r.rule_id AS CHAR) = ?`
-      params.push(String(targetRuleId))
-    } else if (pId) {
-      whereClause += ` AND CAST(r.project_id AS CHAR) = ?`
-      params.push(String(pId))
+    if (!targetRuleId && pId) {
+      const [rRows] = await pool.query<RowDataPacket[]>(
+        'SELECT CAST(id AS CHAR) as ruleId FROM extract_rule WHERE project_id = ? ORDER BY id DESC LIMIT 1',
+        [pId]
+      )
+      if (rRows[0]?.ruleId) targetRuleId = rRows[0].ruleId
     }
 
-    if (groupId === '1') {
-      whereClause += ` AND (r.condition_key LIKE '%leader%' OR r.condition_key LIKE '%Leader%')`
-    } else if (groupId === '2') {
-      whereClause += ` AND (r.condition_key NOT LIKE '%leader%' AND r.condition_key NOT LIKE '%Leader%')`
-    }
-
-    const [resultRows] = await pool.query<RowDataPacket[]>(
-      `SELECT r.id, r.ei_id, r.ei_name, r.ei_phone
-       FROM extract_rule_result r
-       ${whereClause}
-       ORDER BY r.id DESC`,
-      params
+    // 统一交由语音盒子排队顺呼队列执行真实拨号、播音与 DTMF 按键解调判定
+    const queueRes = await noticeQueueService.startQueue(
+      String(pId),
+      String(targetRuleId || ''),
+      String(groupId || '1')
     )
 
-    for (const row of resultRows) {
-      const callbackId = Date.now() + Math.floor(Math.random() * 1000)
-      const callId = `call-${Date.now()}-${row.id}`
-      await pool.query(
-        `INSERT INTO notice_expert_callback 
-          (id, extrace_rule_result_id, call_id, retry_num, remark, insert_time)
-         VALUES (?, ?, ?, 1, '系统已下发语音外呼通知', NOW())`,
-        [callbackId, row.id, callId]
-      )
-      await pool.query(
-        `UPDATE extract_rule_result SET notice_state = 1 WHERE id = ?`,
-        [row.id]
-      )
-      if (row.ei_phone) {
-        voiceBoxService.dial(row.ei_phone, { extractRuleResultId: row.id }).catch(() => {})
-      }
+    if (!queueRes.success) {
+      return res.json(errorResponse(queueRes.message))
     }
 
     res.json(successResponse({
-      totalNotified: resultRows.length,
+      ...queueRes,
       projectId: pId,
       ruleId: targetRuleId
-    }, '外呼通知已下发成功！'))
+    }, queueRes.message))
   } catch (error: any) {
     console.error('下发通知异常:', error)
     res.status(500).json(errorResponse('下发通知失败: ' + error.message))

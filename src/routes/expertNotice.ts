@@ -101,6 +101,11 @@ router.get('/voicebox-status', (_req, res) => {
   res.json(successResponse(voiceBoxService.getStatus(), '语音盒子连接状态查询成功'))
 })
 
+// 2.1.1 语音盒子最近原始报文跟踪 GET /etbApi/expert-notice/voicebox-events
+router.get('/voicebox-events', (_req, res) => {
+  res.json(successResponse(voiceBoxService.getRecentEvents(), '语音盒子最近通信报文'))
+})
+
 // 2.2 外呼排队与顺呼实时状态 GET /etbApi/expert-notice/queue-status
 router.get('/queue-status', (_req, res) => {
   res.json(successResponse(noticeQueueService.getStatus()))
@@ -487,8 +492,11 @@ router.post('/recording/upload', recordingUpload.any(), async (req, res) => {
 
     const callId = String(req.body?.callId || req.query.callId || meta.callId || '').trim()
     const resultId = String(req.body?.extractRuleResultId || req.query.extractRuleResultId || meta.extractRuleResultId || '').trim()
-    const phone = String(req.body?.phone || req.query.phone || meta.phone || '').replace(/^\+86/, '').trim()
-    const durationRaw = req.body?.duration || req.query.duration
+    const origNamePhoneMatch = String(uploaded.originalname || '').match(/(1[3-9]\d{9})/)
+    const phone = String(
+      req.body?.phone || req.body?.number || req.query.phone || req.query.number || meta.phone || origNamePhoneMatch?.[1] || ''
+    ).replace(/^\+86/, '').trim()
+    const durationRaw = req.body?.duration || req.body?.talktime || req.query.duration
     const duration = durationRaw !== undefined && durationRaw !== '' && !isNaN(Number(durationRaw)) ? Number(durationRaw) : null
 
     const savedFileName = uploaded.filename
@@ -518,6 +526,16 @@ router.post('/recording/upload', recordingUpload.any(), async (req, res) => {
         [phone]
       )
       matchedCallbackId = cb[0]?.id || null
+    }
+    if (!matchedCallbackId) {
+      const recentMeta = voiceBoxService.getLastCallMeta()
+      if (recentMeta?.callId && Date.now() - recentMeta.startTime < 5 * 60 * 1000) {
+        const [cb] = await pool.query<RowDataPacket[]>(
+          `SELECT CAST(id AS CHAR) as id FROM notice_expert_callback WHERE call_id = ? ORDER BY id DESC LIMIT 1`,
+          [recentMeta.callId]
+        )
+        matchedCallbackId = cb[0]?.id || null
+      }
     }
 
     const playUrl = matchedCallbackId

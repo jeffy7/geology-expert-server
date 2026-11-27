@@ -9,6 +9,7 @@ import type { RowDataPacket } from 'mysql2'
 export interface ActiveCallMeta {
   callId: string
   phone: string
+  talkId?: string
   extractRuleResultId?: string | number
   audioFileName?: string // 接通后播放的语音文件名（默认为 expert_notice.wav）
   audioUrl?: string      // 接通后播放的语音 URL（服务器生成的 TTS 音频）
@@ -21,6 +22,9 @@ export interface ActiveCallMeta {
 
 interface PendingAudioCheck {
   fileName: string
+  customUrl?: string
+  customMd5?: string
+  downloadRetries: number
   resolve: (ok: boolean) => void
   timer: NodeJS.Timeout
   checkTimer?: NodeJS.Timeout
@@ -58,8 +62,25 @@ class VoiceBoxService {
   private lastCallMeta: ActiveCallMeta | null = null // 挂断后保留，用于匹配延迟到达的 StopRecord/CallRecord 录音上传事件
   private isRecording = false
   private pendingAudioChecks = new Map<string, PendingAudioCheck>()
+  private recentEvents: Array<{ time: string; dir: 'IN' | 'OUT'; raw: string }> = []
   private callResolutionResolver: ((res: { status: 'agreed' | 'rejected' | 'no_response', keypress?: string, reason?: string }) => void) | null = null
   private callTimeoutTimer: NodeJS.Timeout | null = null
+
+  private pushEvent(dir: 'IN' | 'OUT', raw: string) {
+    if (raw === 'HeartBeatData') return
+    this.recentEvents.push({ time: new Date().toISOString(), dir, raw: raw.slice(0, 1200) })
+    if (this.recentEvents.length > 100) {
+      this.recentEvents.shift()
+    }
+  }
+
+  public getRecentEvents() {
+    return this.recentEvents
+  }
+
+  public getLastCallMeta() {
+    return this.currentCall || this.lastCallMeta
+  }
 
   constructor() {
     this.host = process.env.VOICEBOX_HOST || '192.168.2.4'
@@ -246,6 +267,7 @@ class VoiceBoxService {
    * 处理盒子返回的业务事件报文
    */
   private processBoxMessage(text: string) {
+    this.pushEvent('IN', text)
     try {
       const data = JSON.parse(text)
       const msgType = data.type || ''
@@ -271,27 +293,35 @@ class VoiceBoxService {
         return
       }
 
-      // 1.1 音频下载结果响应 -> 立即触发 CheckAudioDownload 确认
+      // 1.1 音频下载结果响应 -> 成功时立即校验；失败时自动重试 audiodownload（最多 2 次）
       if (msgType === 'CommandResponse' && invokeCmd === 'audiodownload') {
         const ok = this.isSuccessState(data.data?.state)
         const remotePath = String(dyn.path || dyn.filename || '')
         const baseName = remotePath ? path.basename(remotePath.replace(/\\/g, '/')) : ''
         console.log(`[VoiceBox-IoT] 📥 盒子音频下载回包: state=${data.data?.state}, path=${remotePath}, message=${data.message || ''}`)
-        if (baseName && this.pendingAudioChecks.has(baseName)) {
-          this.sendCheckAudioDownload(baseName)
-        } else if (this.pendingAudioChecks.size === 1) {
-          const onlyKey = Array.from(this.pendingAudioChecks.keys())[0]
+        const targetKey = (baseName && this.pendingAudioChecks.has(baseName))
+          ? baseName
+          : (this.pendingAudioChecks.size === 1 ? Array.from(this.pendingAudioChecks.keys())[0] : '')
+        if (targetKey) {
+          const pending = this.pendingAudioChecks.get(targetKey)!
           if (ok) {
-            this.sendCheckAudioDownload(onlyKey)
+            this.sendCheckAudioDownload(targetKey)
+          } else if (pending.downloadRetries < 2) {
+            pending.downloadRetries++
+            console.warn(`[VoiceBox-IoT] ⚠️ 盒子下载 ${targetKey} 返回 state=false，300ms 后自动重试第 ${pending.downloadRetries} 次...`)
+            pending.checkTimer = setTimeout(() => {
+              this.downloadNoticeAudio(pending.fileName, pending.customUrl, pending.customMd5)
+            }, 300)
           }
         }
         return
       }
 
-      // 1.2 音频下载校验响应 (对齐原工程 VoiceListener -> CheckAudioDownloadEvent)
+      // 1.2 音频下载校验响应 (对齐原工程 VoiceListener -> CheckAudioDownloadEvent，兼容 dynamicdata.path)
       if (msgType === 'CommandResponse' && invokeCmd === 'checkaudiodownload') {
         const ok = this.isSuccessState(data.data?.state)
-        const fileName = String(dyn.filename || dyn.content || '')
+        const rawPath = String(dyn.path || dyn.filename || dyn.content || '')
+        const fileName = rawPath ? path.basename(rawPath.replace(/\\/g, '/')) : ''
         console.log(`[VoiceBox-IoT] 🔍 音频文件校验结果: state=${data.data?.state}, file=${fileName}, message=${data.message || ''}`)
         const targetKey = fileName && this.pendingAudioChecks.has(fileName)
           ? fileName
@@ -305,7 +335,7 @@ class VoiceBoxService {
             pending.resolve(true)
           } else if (pending.attempts < 3) {
             pending.attempts++
-            pending.checkTimer = setTimeout(() => this.sendCheckAudioDownload(targetKey), 1500)
+            pending.checkTimer = setTimeout(() => this.sendCheckAudioDownload(targetKey), 1200)
           }
         }
         return
@@ -313,7 +343,19 @@ class VoiceBoxService {
 
       // 1.3 录音启停与上传回包 (StartRecord_Multi / StopRecord_Multi / UploadFile)
       if (msgType === 'CommandResponse' && invokeCmd === 'startrecord_multi') {
+        const ok = this.isSuccessState(data.data?.state)
         console.log(`[VoiceBox-IoT] 🎙️ 盒子开始录音回包: state=${data.data?.state}, message=${data.message || ''}`)
+        if (!ok) {
+          this.isRecording = false
+          if (this.currentCall) {
+            this.currentCall.recordingStarted = false
+            pool.query(
+              `UPDATE notice_expert_callback SET record_state = 0, last_update_time = NOW() WHERE call_id = ? AND record_state = 1`,
+              [this.currentCall.callId]
+            ).catch(() => {})
+          }
+          return
+        }
         const recName = dyn.recordname || dyn.filename || dyn.file || dyn.path
         if (recName && this.currentCall) {
           this.currentCall.boxRecordFile = String(recName)
@@ -386,7 +428,14 @@ class VoiceBoxService {
           return
         }
 
-        // 接通 -> 立即开启全程通话录音 (StartRecord_Multi) + 播放通知语音 (PlayStartRecord_Multi)
+        // 捕获硬件 talkid（用于 EV982E 网络盒子 AutoUpload 录音回传精准匹配）
+        if (dyn.talkid && this.currentCall) {
+          this.currentCall.talkId = String(dyn.talkid)
+          this.lastCallMeta = { ...this.currentCall }
+        }
+
+        // 接通 -> 立即播放通知语音 (PlayStartRecord_Multi)
+        // 注：EV982E 嵌入式网络盒子不支持 StartRecord_Multi，需在盒子后台开启 AutoRecord + AutoUpload 指向 /etbApi/expert-notice/recording/upload
         if (
           realtimestate === 'outconnected' ||
           realtimestate === 'inconnected' ||
@@ -399,8 +448,7 @@ class VoiceBoxService {
             this.currentCall.connectTime = Date.now()
             this.lastCallMeta = { ...this.currentCall }
           }
-          console.log(`[VoiceBox-IoT] 🔊 通话已接通 (${realtimestate})，同步开启通话录音并播报通知语音...`)
-          this.startRecord()
+          console.log(`[VoiceBox-IoT] 🔊 通话已接通 (${realtimestate})，立即下发 PlayStartRecord_Multi 播报通知语音...`)
           this.playNoticeAudio()
         }
 
@@ -784,6 +832,9 @@ class VoiceBoxService {
 
       this.pendingAudioChecks.set(customFileName, {
         fileName: customFileName,
+        customUrl,
+        customMd5,
+        downloadRetries: 0,
         resolve,
         timer,
         attempts: 1
@@ -859,15 +910,18 @@ class VoiceBoxService {
   }
 
   /**
-   * 通过硬件语音盒子 SIM 卡发送短信 (SendSMS)
+   * 通过硬件语音盒子 SIM 卡发送短信 (对齐原工程 EV982 真实指令 SendSMSBySMSID)
    */
-  public sendSms(phone: string, content: string): boolean {
+  public sendSms(phone: string, content: string, smsId?: string): boolean {
     if (!this.isConnected || !this.isHandshaked) return false
     const cleanPhone = phone.replace(/^\+86/, '').trim()
-    console.log(`[VoiceBox-IoT] ✉️ 下发盒子硬件短信指令: SendSMS -> ${cleanPhone}`)
+    const cid = smsId || `${Date.now()}${Math.floor(100 + Math.random() * 900)}`
+    console.log(`[VoiceBox-IoT] ✉️ 下发盒子硬件短信指令: SendSMSBySMSID -> ${cleanPhone} (cid=${cid})`)
     this.sendWsJson({
-      command: 'SendSMS',
+      command: 'SendSMSBySMSID',
+      cid,
       arguments: {
+        devicename: this.devicename,
         phone: cleanPhone,
         content
       }
@@ -906,6 +960,7 @@ class VoiceBoxService {
 
   private sendWsRaw(text: string) {
     if (!this.socket || !this.isConnected || !this.isHandshaked) return
+    this.pushEvent('OUT', text)
 
     const payload = Buffer.from(text, 'utf-8')
     const length = payload.length

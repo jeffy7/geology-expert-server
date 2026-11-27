@@ -49,12 +49,57 @@ export class TtsService {
   }
 
   /**
-   * 启动自检：确保兜底标准播报音频 uploads/audio/expert_notice.wav 存在
+   * 规范化 WAV 文件为标准 44 字节头 PCM WAV（移除 macOS say 生成的 FLLR 等扩展块，确保硬件语音盒子可直接解码播音）
+   */
+  private normalizeCanonicalPcmWav(filePath: string) {
+    try {
+      const buf = fs.readFileSync(filePath)
+      if (buf.length < 44 || buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WAVE') {
+        return
+      }
+      let offset = 12
+      let fmtChunk: Buffer | null = null
+      let dataChunk: Buffer | null = null
+      while (offset + 8 <= buf.length) {
+        const chunkId = buf.subarray(offset, offset + 4).toString('ascii')
+        const chunkSize = buf.readUInt32LE(offset + 4)
+        const payloadStart = offset + 8
+        const payloadEnd = Math.min(buf.length, payloadStart + chunkSize)
+        if (chunkId === 'fmt ') {
+          fmtChunk = buf.subarray(payloadStart, Math.min(payloadEnd, payloadStart + 16))
+        } else if (chunkId === 'data') {
+          dataChunk = buf.subarray(payloadStart, payloadEnd)
+        }
+        offset = payloadStart + chunkSize + (chunkSize % 2)
+      }
+      if (!fmtChunk || fmtChunk.length < 16 || !dataChunk) return
+      // 若本身已是标准 44 字节头则跳过
+      if (buf.subarray(36, 40).toString('ascii') === 'data' && buf.length === 44 + dataChunk.length) {
+        return
+      }
+      const header = Buffer.alloc(44)
+      header.write('RIFF', 0, 4, 'ascii')
+      header.writeUInt32LE(36 + dataChunk.length, 4)
+      header.write('WAVE', 8, 4, 'ascii')
+      header.write('fmt ', 12, 4, 'ascii')
+      header.writeUInt32LE(16, 16)
+      fmtChunk.copy(header, 20, 0, 16)
+      header.write('data', 36, 4, 'ascii')
+      header.writeUInt32LE(dataChunk.length, 40)
+      fs.writeFileSync(filePath, Buffer.concat([header, dataChunk]))
+    } catch (e: any) {
+      console.warn('[TTS] 规范化 WAV 头异常（保留原文件）:', e.message)
+    }
+  }
+
+  /**
+   * 启动自检：确保兜底标准播报音频 uploads/audio/expert_notice.wav 存在且为标准 44 字节头 WAV
    */
   public async ensureDefaultNoticeAudio(): Promise<TtsResult> {
     const defaultName = 'expert_notice.wav'
     const defaultPath = path.join(this.outputDir, defaultName)
     if (fs.existsSync(defaultPath) && fs.statSync(defaultPath).size > 1000) {
+      this.normalizeCanonicalPcmWav(defaultPath)
       const md5 = crypto.createHash('md5').update(fs.readFileSync(defaultPath)).digest('hex')
       return {
         success: true,
@@ -98,13 +143,14 @@ export class TtsService {
     }
 
     let tempFile = ''
+    const tempOutWav = path.join(this.outputDir, `.${safeFileName}.${Date.now()}.tmp.wav`)
     try {
       if (platform === 'darwin') {
         try {
-          // 方案 1：macOS 原生直出 8kHz 16bit 单声道标准 WAV（零外部依赖）
+          // 方案 1：macOS 原生直出 8kHz 16bit 单声道标准 WAV（零外部依赖，先写临时文件再原子替换）
           await execFilePromise(
             'say',
-            ['-v', 'Tingting', '--file-format=WAVE', '--data-format=LEI16@8000', '-o', finalWavPath, safeText],
+            ['-v', 'Tingting', '--file-format=WAVE', '--data-format=LEI16@8000', '-o', tempOutWav, safeText],
             { timeout: 20000 }
           )
         } catch {
@@ -112,18 +158,18 @@ export class TtsService {
           tempFile = path.join(os.tmpdir(), `tts-${Date.now()}-${Math.floor(Math.random() * 1000)}.aiff`)
           await execFilePromise('say', ['-v', 'Tingting', '-o', tempFile, safeText], { timeout: 20000 })
           try {
-            await execFilePromise('afconvert', ['-f', 'WAVE', '-d', 'LEI16@8000', '-c', '1', tempFile, finalWavPath], { timeout: 20000 })
+            await execFilePromise('afconvert', ['-f', 'WAVE', '-d', 'LEI16@8000', '-c', '1', tempFile, tempOutWav], { timeout: 20000 })
           } catch {
-            await execFilePromise('ffmpeg', ['-y', '-i', tempFile, '-ar', '8000', '-ac', '1', '-acodec', 'pcm_s16le', finalWavPath], { timeout: 20000 })
+            await execFilePromise('ffmpeg', ['-y', '-i', tempFile, '-ar', '8000', '-ac', '1', '-acodec', 'pcm_s16le', tempOutWav], { timeout: 20000 })
           }
         }
       } else {
         tempFile = path.join(os.tmpdir(), `tts-${Date.now()}-${Math.floor(Math.random() * 1000)}.wav`)
         await execFilePromise('ekho', ['-v', 'Mandarin', '-o', tempFile, safeText], { timeout: 20000 })
         try {
-          await execFilePromise('ffmpeg', ['-y', '-i', tempFile, '-ar', '8000', '-ac', '1', '-acodec', 'pcm_s16le', finalWavPath], { timeout: 20000 })
+          await execFilePromise('ffmpeg', ['-y', '-i', tempFile, '-ar', '8000', '-ac', '1', '-acodec', 'pcm_s16le', tempOutWav], { timeout: 20000 })
         } catch {
-          fs.copyFileSync(tempFile, finalWavPath)
+          fs.copyFileSync(tempFile, tempOutWav)
         }
       }
 
@@ -131,9 +177,13 @@ export class TtsService {
         fs.unlinkSync(tempFile)
       }
 
-      if (!fs.existsSync(finalWavPath) || fs.statSync(finalWavPath).size === 0) {
+      if (!fs.existsSync(tempOutWav) || fs.statSync(tempOutWav).size === 0) {
         throw new Error('合成输出音频文件为空')
       }
+
+      // 剥离 macOS FLLR 等非标准块，输出标准 44 字节 RIFF/WAVE 头后再原子落盘
+      this.normalizeCanonicalPcmWav(tempOutWav)
+      fs.renameSync(tempOutWav, finalWavPath)
 
       const md5 = crypto.createHash('md5').update(fs.readFileSync(finalWavPath)).digest('hex')
       return {
@@ -146,6 +196,9 @@ export class TtsService {
     } catch (err: any) {
       if (tempFile && fs.existsSync(tempFile)) {
         try { fs.unlinkSync(tempFile) } catch {}
+      }
+      if (fs.existsSync(tempOutWav)) {
+        try { fs.unlinkSync(tempOutWav) } catch {}
       }
       console.warn('[TTS] 离线生成异常，启用兜底音频:', err.message)
       return {

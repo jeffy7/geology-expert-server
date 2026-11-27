@@ -221,8 +221,13 @@ class NoticeQueueService {
           audioFileName = customName
           audioUrl = `/etbApi/expert-system/expert-notice/audio/play/${audioFileName}`
           if (vmsConfig.channel === 'voicebox' && voiceBoxService.getStatus().handshaked) {
-            // 对齐原工程两阶段下载校验：等待 CheckAudioDownload 确认完成后再拨号
-            await voiceBoxService.downloadNoticeAudioAndWait(audioFileName, undefined, ttsRes.md5, 8000)
+            // 对齐原工程两阶段下载校验：等待 CheckAudioDownload 确认完成后再拨号；若盒子下载仍失败则降级到预缓存的兜底语音
+            const downloadOk = await voiceBoxService.downloadNoticeAudioAndWait(audioFileName, undefined, ttsRes.md5, 8000)
+            if (!downloadOk) {
+              console.warn(`[NoticeQueue] ⚠️ 盒子下载专属音频 ${audioFileName} 失败，自动降级为兜底音频 expert_notice.wav`)
+              audioFileName = 'expert_notice.wav'
+              audioUrl = `/etbApi/expert-system/expert-notice/audio/play/${audioFileName}`
+            }
           }
         }
       } catch (ttsErr: any) {

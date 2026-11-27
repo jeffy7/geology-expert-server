@@ -9,10 +9,22 @@ import type { RowDataPacket } from 'mysql2'
 export interface ActiveCallMeta {
   callId: string
   phone: string
-  extractRuleResultId?: number
+  extractRuleResultId?: string | number
   audioFileName?: string // 接通后播放的语音文件名（默认为 expert_notice.wav）
   audioUrl?: string      // 接通后播放的语音 URL（服务器生成的 TTS 音频）
   startTime: number
+  connectTime?: number
+  boxRecordFile?: string
+  recordingStarted?: boolean
+  recordUploadTriggered?: boolean
+}
+
+interface PendingAudioCheck {
+  fileName: string
+  resolve: (ok: boolean) => void
+  timer: NodeJS.Timeout
+  checkTimer?: NodeJS.Timeout
+  attempts: number
 }
 
 /**
@@ -43,6 +55,9 @@ class VoiceBoxService {
   private reconnectTimer: NodeJS.Timeout | null = null
   private activeCalls = new Map<string, ActiveCallMeta>() // phone -> ActiveCallMeta
   private currentCall: ActiveCallMeta | null = null
+  private lastCallMeta: ActiveCallMeta | null = null // 挂断后保留，用于匹配延迟到达的 StopRecord/CallRecord 录音上传事件
+  private isRecording = false
+  private pendingAudioChecks = new Map<string, PendingAudioCheck>()
   private callResolutionResolver: ((res: { status: 'agreed' | 'rejected' | 'no_response', keypress?: string, reason?: string }) => void) | null = null
   private callTimeoutTimer: NodeJS.Timeout | null = null
 
@@ -52,31 +67,30 @@ class VoiceBoxService {
     this.devicename = process.env.VOICEBOX_DEVICE_NAME || 'EV982EEA9821560762'
   }
 
-  /**
-   * 启动语音盒子连接
-   */
   public start() {
     if (this.socket) return
     this.connect()
   }
 
   private connect() {
-    console.log(`[VoiceBox-IoT] 正在连接硬件语音盒子 ${this.host}:${this.port}...`)
-    this.socket = net.createConnection({ host: this.host, port: this.port }, () => {
+    console.log(`[VoiceBox-IoT] 正在连接内网硬件语音盒子 ${this.host}:${this.port} ...`)
+    this.socket = new net.Socket()
+    this.socket.setKeepAlive(true, 10000)
+
+    this.socket.connect(this.port, this.host, () => {
       this.isConnected = true
-      this.buffer = Buffer.alloc(0)
-      console.log(`[VoiceBox-IoT] TCP 链路已建立，开始 WebSocket 协议握手...`)
-
+      const key = crypto.randomBytes(16).toString('base64')
       const handshake = [
-        'GET /api HTTP/1.1',
+        `GET /api HTTP/1.1`,
         `Host: ${this.host}:${this.port}`,
-        'Upgrade: websocket',
-        'Connection: Upgrade',
-        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
-        'Sec-WebSocket-Version: 13',
-        '\r\n'
+        `Upgrade: websocket`,
+        `Connection: Upgrade`,
+        `Sec-WebSocket-Key: ${key}`,
+        `Sec-WebSocket-Version: 13`,
+        `Origin: http://${this.host}`,
+        ``,
+        ``
       ].join('\r\n')
-
       this.socket?.write(handshake)
     })
 
@@ -98,11 +112,19 @@ class VoiceBoxService {
   private cleanup() {
     this.isConnected = false
     this.isHandshaked = false
+    this.isRecording = false
     this.socket = null
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer)
       this.heartbeatTimer = null
     }
+    // 清理未决的音频下载校验，避免阻塞调用方
+    for (const [, p] of this.pendingAudioChecks.entries()) {
+      clearTimeout(p.timer)
+      if (p.checkTimer) clearTimeout(p.checkTimer)
+      p.resolve(false)
+    }
+    this.pendingAudioChecks.clear()
   }
 
   private scheduleReconnect() {
@@ -126,14 +148,10 @@ class VoiceBoxService {
           this.buffer = this.buffer.subarray(endIdx + 4)
           console.log(`[VoiceBox-IoT] ✅ WebSocket 握手成功！正在清理旧连接并初始化设备...`)
 
-          // 1. 关闭非当前旧连接，避免 DTMF 事件被旧客户端或历史进程截获
           this.sendWsJson({ command: 'CloseOldWs' })
-
-          // 2. 下发设备开启指令 (1:1 对齐原工程 NettyChannelInboundHandlerAdapter)
           this.sendWsJson({ command: 'OpenDevice_Multi' })
           this.sendWsJson({ command: 'GetConnectedState_Multi' })
 
-          // 开启 30 秒心跳
           this.heartbeatTimer = setInterval(() => {
             this.sendWsRaw('HeartBeatData')
           }, 30000)
@@ -165,20 +183,63 @@ class VoiceBoxService {
       }
 
       if (this.buffer.length < offset + length) {
-        break // 缓冲区半包，等待后续数据
+        break
       }
 
       const payload = this.buffer.subarray(offset, offset + length)
       this.buffer = this.buffer.subarray(offset + length)
 
       const opcode = firstByte & 0x0f
-      if (opcode === 0x01) { // 文本帧
+      if (opcode === 0x01) {
         const text = payload.toString('utf-8')
         this.processBoxMessage(text)
-      } else if (opcode === 0x08) { // 关闭帧
+      } else if (opcode === 0x08) {
         this.socket?.destroy()
       }
     }
+  }
+
+  private parseDynamicData(raw: any): Record<string, any> {
+    if (!raw) return {}
+    if (typeof raw === 'object') return raw
+    if (typeof raw === 'string') {
+      try { return JSON.parse(raw) } catch { return {} }
+    }
+    return {}
+  }
+
+  private isSuccessState(state: any): boolean {
+    if (state === true || state === 1 || state === 0) return true
+    const s = String(state ?? '').toLowerCase().trim()
+    return s === 'true' || s === 'ok' || s === 'success' || s === '1' || s === '0'
+  }
+
+  /**
+   * 尝试从盒子报文提取录音文件路径，并在捕获到后自动下发 UploadFile 指令上传到本服务端
+   */
+  private handleCapturedRecordFile(boxFilePath: string, durationSec?: number) {
+    const cleanPath = String(boxFilePath || '').trim()
+    if (!cleanPath) return
+    const meta = this.currentCall || this.lastCallMeta
+    if (!meta) return
+
+    if (meta.recordUploadTriggered && meta.boxRecordFile === cleanPath) return // 防止重复触发上传
+    meta.boxRecordFile = cleanPath
+    meta.recordUploadTriggered = true
+
+    const baseName = path.basename(cleanPath.replace(/\\/g, '/'))
+    const computedDuration = durationSec ?? (meta.connectTime ? Math.max(1, Math.round((Date.now() - meta.connectTime) / 1000)) : null)
+
+    pool.query(
+      `UPDATE notice_expert_callback
+       SET record_file_name = COALESCE(record_file_name, ?),
+           record_duration = COALESCE(?, record_duration),
+           last_update_time = NOW()
+       WHERE call_id = ?`,
+      [baseName, computedDuration, meta.callId]
+    ).catch((e) => console.warn('[VoiceBox-IoT] 写入录音文件名失败:', e.message))
+
+    this.triggerRecordUpload(cleanPath, meta)
   }
 
   /**
@@ -188,50 +249,114 @@ class VoiceBoxService {
     try {
       const data = JSON.parse(text)
       const msgType = data.type || ''
+      const invokeCmd = String(data.data?.invoke_command || '').toLowerCase()
+      const dyn = this.parseDynamicData(data.dynamicdata)
 
-      // 0. 底层指令跟踪 (开启开发版后推送)
+      // 0. 底层指令跟踪
       if (msgType === 'InstructionTrace') {
         console.log(`[VoiceBox-IoT] 🔍 [Trace] ${data.message || ''}`)
       }
 
-      // 1. 设备初始化响应 (原工程标准对齐：OpenDevice_Multi -> GetConnectedState_Multi)
-      if (msgType === 'CommandResponse' && (data.data?.invoke_command === 'OpenDevice_Multi' || data.data?.invoke_command === 'GetConnectedState_Multi')) {
+      // 1. 设备初始化响应
+      if (msgType === 'CommandResponse' && (invokeCmd === 'opendevice_multi' || invokeCmd === 'getconnectedstate_multi')) {
         if (data.devicename) {
           this.devicename = data.devicename
         }
-        if (data.dynamicdata?.devicelist) {
-          const list = String(data.dynamicdata.devicelist).split(',')
+        if (dyn.devicelist) {
+          const list = String(dyn.devicelist).split(',')
           if (list[0]) this.devicename = list[0].trim()
         }
         console.log(`[VoiceBox-IoT] 硬件就绪，设备号: ${this.devicename}, 状态: ${data.data?.state ?? 'OK'}`)
-
-        // 硬件就绪后，下发通知音频下载指令，确保 /mnt/webaudiodownload/expert_notice.wav 预先下载就绪
-        this.downloadNoticeAudio()
+        this.downloadNoticeAudio('expert_notice.wav')
         return
       }
 
-      // 1.1 音频下载结果响应
-      if (msgType === 'CommandResponse' && data.data?.invoke_command === 'audiodownload') {
-        let dyn = data.dynamicdata || {}
-        if (typeof dyn === 'string') {
-          try { dyn = JSON.parse(dyn) } catch (_) {}
+      // 1.1 音频下载结果响应 -> 立即触发 CheckAudioDownload 确认
+      if (msgType === 'CommandResponse' && invokeCmd === 'audiodownload') {
+        const ok = this.isSuccessState(data.data?.state)
+        const remotePath = String(dyn.path || dyn.filename || '')
+        const baseName = remotePath ? path.basename(remotePath.replace(/\\/g, '/')) : ''
+        console.log(`[VoiceBox-IoT] 📥 盒子音频下载回包: state=${data.data?.state}, path=${remotePath}, message=${data.message || ''}`)
+        if (baseName && this.pendingAudioChecks.has(baseName)) {
+          this.sendCheckAudioDownload(baseName)
+        } else if (this.pendingAudioChecks.size === 1) {
+          const onlyKey = Array.from(this.pendingAudioChecks.keys())[0]
+          if (ok) {
+            this.sendCheckAudioDownload(onlyKey)
+          }
         }
-        console.log(`[VoiceBox-IoT] 📥 盒子音频下载状态回包: state=${data.data?.state}, path=${dyn.path || ''}, message=${data.message || '下载成功'}`)
         return
       }
 
-      // 1.2 文件校验响应
-      if (msgType === 'CommandResponse' && data.data?.invoke_command === 'CheckAudioDownload') {
-        console.log(`[VoiceBox-IoT] 🔍 音频文件校验结果: state=${data.data?.state}, message=${data.message || ''}`)
+      // 1.2 音频下载校验响应 (对齐原工程 VoiceListener -> CheckAudioDownloadEvent)
+      if (msgType === 'CommandResponse' && invokeCmd === 'checkaudiodownload') {
+        const ok = this.isSuccessState(data.data?.state)
+        const fileName = String(dyn.filename || dyn.content || '')
+        console.log(`[VoiceBox-IoT] 🔍 音频文件校验结果: state=${data.data?.state}, file=${fileName}, message=${data.message || ''}`)
+        const targetKey = fileName && this.pendingAudioChecks.has(fileName)
+          ? fileName
+          : (this.pendingAudioChecks.size > 0 ? Array.from(this.pendingAudioChecks.keys())[0] : '')
+        if (targetKey) {
+          const pending = this.pendingAudioChecks.get(targetKey)!
+          if (ok) {
+            clearTimeout(pending.timer)
+            if (pending.checkTimer) clearTimeout(pending.checkTimer)
+            this.pendingAudioChecks.delete(targetKey)
+            pending.resolve(true)
+          } else if (pending.attempts < 3) {
+            pending.attempts++
+            pending.checkTimer = setTimeout(() => this.sendCheckAudioDownload(targetKey), 1500)
+          }
+        }
         return
       }
 
-      // 2. 捕获专家按键事件 (DTMF) - 严密解析 dynamicdata（兼容 JSON 字符串与嵌套对象，对齐 voice_box_tester.html）
-      let dynData = data.dynamicdata || {}
-      if (typeof dynData === 'string') {
-        try { dynData = JSON.parse(dynData) } catch (_) {}
+      // 1.3 录音启停与上传回包 (StartRecord_Multi / StopRecord_Multi / UploadFile)
+      if (msgType === 'CommandResponse' && invokeCmd === 'startrecord_multi') {
+        console.log(`[VoiceBox-IoT] 🎙️ 盒子开始录音回包: state=${data.data?.state}, message=${data.message || ''}`)
+        const recName = dyn.recordname || dyn.filename || dyn.file || dyn.path
+        if (recName && this.currentCall) {
+          this.currentCall.boxRecordFile = String(recName)
+        }
+        return
       }
-      const rawKey = dynData?.dtmf || dynData?.keypress || data.keypress || data.dtmf || (data.data && (data.data.dtmf || data.data.keypress))
+
+      if (msgType === 'CommandResponse' && invokeCmd === 'stoprecord_multi') {
+        console.log(`[VoiceBox-IoT] ⏹️ 盒子停止录音回包: state=${data.data?.state}, dyn=${JSON.stringify(dyn)}, message=${data.message || ''}`)
+        this.isRecording = false
+        const recPath = dyn.recordname || dyn.filename || dyn.file || dyn.path || data.data?.path || this.currentCall?.boxRecordFile || this.lastCallMeta?.boxRecordFile
+        if (recPath) {
+          this.handleCapturedRecordFile(String(recPath))
+        }
+        return
+      }
+
+      if (msgType === 'CommandResponse' && invokeCmd === 'uploadfile') {
+        const ok = this.isSuccessState(data.data?.state)
+        console.log(`[VoiceBox-IoT] ☁️ 盒子上传录音文件回包: ok=${ok}, message=${data.message || ''}`)
+        const meta = this.currentCall || this.lastCallMeta
+        if (!ok && meta) {
+          pool.query(
+            `UPDATE notice_expert_callback SET record_state = IF(record_state = 2, 2, 3), last_update_time = NOW() WHERE call_id = ?`,
+            [meta.callId]
+          ).catch(() => {})
+        }
+        return
+      }
+
+      // 1.4 独立通话记录 / 自动录音事件 (CallRecord / CallRecordLast / AutoRecord)
+      if (msgType === 'CallRecord' || msgType === 'CallRecordLast' || msgType === 'AutoRecord') {
+        console.log(`[VoiceBox-IoT]📼 收到盒子录音/话单事件 (${msgType}):`, JSON.stringify(dyn))
+        const recPath = dyn.recordname || dyn.recordfile || dyn.filename || dyn.file || dyn.path
+        const duration = dyn.duration !== undefined ? Number(dyn.duration) : (dyn.talktime !== undefined ? Number(dyn.talktime) : undefined)
+        if (recPath) {
+          this.handleCapturedRecordFile(String(recPath), Number.isFinite(duration) ? duration : undefined)
+        }
+        return
+      }
+
+      // 2. 捕获专家按键事件 (DTMF)
+      const rawKey = dyn?.dtmf || dyn?.keypress || data.keypress || data.dtmf || (data.data && (data.data.dtmf || data.data.keypress))
       const key = rawKey !== undefined && rawKey !== null ? String(rawKey).trim() : ''
 
       if ((msgType === 'DTMF' || key) && key && key !== 'E') {
@@ -240,28 +365,20 @@ class VoiceBoxService {
         return
       }
 
-      // 3. 通话实时状态事件
+      // 3. 通话实时状态事件 (RealTimeState)
       if (msgType === 'RealTimeState') {
-        let dynamicdata = data.dynamicdata || {}
-        if (typeof dynamicdata === 'string') {
-          try { dynamicdata = JSON.parse(dynamicdata) } catch (_) {}
-        }
-        const realtimestate = String(dynamicdata.realtimestate || dynamicdata.state || '').toLowerCase()
-        const stateMsg = String(data.message || dynamicdata.message || '')
-        console.log(`[VoiceBox-IoT] 📞 通话状态事件: realtimestate=${realtimestate}, message=${stateMsg}, raw=${JSON.stringify(dynamicdata)}`)
+        const realtimestate = String(dyn.realtimestate || dyn.state || '').toLowerCase()
+        const stateMsg = String(data.message || dyn.message || '')
+        console.log(`[VoiceBox-IoT] 📞 通话状态事件: realtimestate=${realtimestate}, message=${stateMsg}, raw=${JSON.stringify(dyn)}`)
 
-        // 呼出中：按原厂规范下发 closeheadsettochannel_Multi 切断耳机麦克风送音，防止底噪干扰 DTMF 解调
         if (realtimestate === 'outgoing') {
-          console.log(`[VoiceBox-IoT] 🔌 正在下发 closeheadsettochannel_Multi 切换音频通道（净化信道，启用 DTMF 硬件采样）...`)
           this.sendWsJson({
             command: 'closeheadsettochannel_Multi',
             arguments: { devicename: this.devicename }
           })
         }
 
-        // 呼入自动接听（方便用户主动拨打盒子测试语音）
         if (realtimestate === 'incoming') {
-          console.log(`[VoiceBox-IoT] 📥 检测到电话呼入 (${dynamicdata.number || ''})，自动下发 Answer_Multi 接听测试...`)
           this.sendWsJson({
             command: 'Answer_Multi',
             arguments: { devicename: this.devicename }
@@ -269,7 +386,7 @@ class VoiceBoxService {
           return
         }
 
-        // 检测到接通（呼出接通 outconnected / 呼入接听 inconnected / connected / 包含接听），立即播放通知语音
+        // 接通 -> 立即开启全程通话录音 (StartRecord_Multi) + 播放通知语音 (PlayStartRecord_Multi)
         if (
           realtimestate === 'outconnected' ||
           realtimestate === 'inconnected' ||
@@ -278,11 +395,16 @@ class VoiceBoxService {
           stateMsg.includes('接听') ||
           stateMsg.includes('接通')
         ) {
-          console.log(`[VoiceBox-IoT] 🔊 通话已接通 (${realtimestate})，立即向盒子下发 PlayStartRecord_Multi 播音指令...`)
+          if (this.currentCall) {
+            this.currentCall.connectTime = Date.now()
+            this.lastCallMeta = { ...this.currentCall }
+          }
+          console.log(`[VoiceBox-IoT] 🔊 通话已接通 (${realtimestate})，同步开启通话录音并播报通知语音...`)
+          this.startRecord()
           this.playNoticeAudio()
         }
 
-        // 检测到挂断 / 闲置 (idle, hangup, disconnected, 0, 挂断)
+        // 挂断 / 闲置 -> 停止录音并拉起上传
         if (
           realtimestate === 'idle' ||
           realtimestate === 'hangup' ||
@@ -292,8 +414,13 @@ class VoiceBoxService {
           stateMsg.includes('空闲') ||
           stateMsg.includes('结束')
         ) {
+          if (this.isRecording) {
+            this.stopRecord(true)
+          }
+          if (dyn.recordname) {
+            this.handleCapturedRecordFile(String(dyn.recordname))
+          }
           if (this.currentCall && this.callResolutionResolver) {
-            // 延时 1.5 秒，避免按键事件比挂断包微延迟到达
             setTimeout(() => {
               if (this.callResolutionResolver) {
                 console.log(`[VoiceBox-IoT] 📴 通话已挂断且未收到确认按键，触发无应答流转`)
@@ -303,6 +430,7 @@ class VoiceBoxService {
                   clearTimeout(this.callTimeoutTimer)
                   this.callTimeoutTimer = null
                 }
+                this.lastCallMeta = this.currentCall ? { ...this.currentCall } : this.lastCallMeta
                 this.currentCall = null
                 resolver({
                   status: 'no_response',
@@ -315,12 +443,8 @@ class VoiceBoxService {
         return
       }
 
-      // 4. 放音状态事件 (PlayState) 播完后保持静音监听按键（对齐逆向原厂工程，保持静默监听 DTMF）
+      // 4. 放音状态事件 (PlayState)
       if (msgType === 'PlayState') {
-        let dyn = data.dynamicdata || {}
-        if (typeof dyn === 'string') {
-          try { dyn = JSON.parse(dyn) } catch (_) {}
-        }
         const isPlaying = String(dyn.isplaying) === 'true'
         const filename = dyn.filename || ''
         if (isPlaying) {
@@ -333,27 +457,100 @@ class VoiceBoxService {
 
       console.log(`[VoiceBox-IoT] 收到盒子报文:`, text)
     } catch {
-      // 过滤非 JSON 纯文本心跳等回包
+      // 忽略纯文本心跳回包
     }
   }
 
   /**
-   * 按键业务回调处理：自动驱动数据库与状态变更 (公有供 WebSocket、外部回调与本地模拟调用)
+   * 按键确认/拒绝后的联动提醒短信 (对齐 Java VoiceBoxNoticeManager.java:234-277)
+   * 若语音盒子在线则通过硬件 SendSMS 下发；否则按 SMS_MOCK 落库并记录回执
+   */
+  public async dispatchPostKeypressSms(extractRuleResultId: string | number, callId: string, isAgree: boolean) {
+    if (process.env.ENABLE_SMS_NOTICE === 'false') return
+    try {
+      const [rows] = await pool.query<RowDataPacket[]>(
+        `SELECT r.ei_name as eiName, COALESCE(b.phone, r.ei_phone) as phone,
+                p.project_name as projectName,
+                DATE_FORMAT(p.bid_evaluation_time, '%Y-%m-%d %H:%i') as bidTime,
+                IFNULL(p.evaluation_room, '') as room,
+                IFNULL(p.link_phone, '') as linkPhone,
+                p.ext_info as extInfo
+         FROM extract_rule_result r
+         LEFT JOIN expert_info_base b ON r.ei_id = b.id
+         LEFT JOIN project p ON r.project_id = p.id
+         WHERE CAST(r.id AS CHAR) = ? LIMIT 1`,
+        [String(extractRuleResultId)]
+      )
+      const info = rows[0]
+      if (!info || !info.phone) return
+
+      let docRoom = ''
+      if (info.extInfo) {
+        try {
+          const ext = typeof info.extInfo === 'string' ? JSON.parse(info.extInfo) : info.extInfo
+          docRoom = ext?.docRoom || ext?.doc_room || ''
+        } catch {}
+      }
+
+      const smsContent = isAgree
+        ? `【内蒙古地调院评审中心】尊敬的${info.eiName}专家，您已确认参加「${info.projectName || '矿产资源评审'}」项目评审。评审时间：${info.bidTime || '待通知'}，地点：${info.room || '待通知'}${docRoom ? `（资料室：${docRoom}）` : ''}，联系电话：${info.linkPhone || '见平台通知'}。`
+        : `【内蒙古地调院评审中心】尊敬的${info.eiName}专家，系统已记录您本次不参加「${info.projectName || '矿产资源评审'}」项目评审（评审时间：${info.bidTime || '-'}），感谢您的配合。`
+
+      let smsStatus = 1
+      let callBackMsg = ''
+      if (this.isConnected && this.isHandshaked) {
+        this.sendSms(String(info.phone), smsContent)
+        callBackMsg = '已通过硬件语音盒子 SIM 卡通道发送确认短信'
+      } else if (process.env.SMS_MOCK !== 'false') {
+        callBackMsg = '[SMS_MOCK=true] 本地联调模式模拟发送确认短信（未连接物理盒子/商用网关）'
+      } else {
+        smsStatus = 2
+        callBackMsg = '硬件盒子离线且未配置商业短信网关，确认短信未发出'
+      }
+
+      // 1. 回写到 notice_expert_callback
+      await pool.query(
+        `UPDATE notice_expert_callback
+         SET sms_notice_state = ?, sms_notice_content = ?, last_update_time = NOW()
+         WHERE call_id = ? OR CAST(extrace_rule_result_id AS CHAR) = ?`,
+        [smsStatus, smsContent, callId, String(extractRuleResultId)]
+      ).catch(() => {})
+
+      // 2. 同步记入 bulk_sms / bulk_sms_detail 留痕
+      const bulkId = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`
+      const detailId = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`
+      await pool.query(
+        `INSERT INTO bulk_sms (id, content, insert_person_name, insert_time, del_flag) VALUES (?, ?, '系统外呼联动', NOW(), 0)`,
+        [bulkId, smsContent]
+      ).catch(() => {})
+      await pool.query(
+        `INSERT INTO bulk_sms_detail (id, bulk_sms_id, phone, name, status, send_date_time, call_back, insert_time, del_flag)
+         VALUES (?, ?, ?, ?, ?, NOW(), ?, NOW(), 0)`,
+        [detailId, bulkId, String(info.phone), info.eiName || '专家', smsStatus, callBackMsg]
+      ).catch(() => {})
+
+      console.log(`[VoiceBox-IoT] ✉️ 专家按键联动短信处理完成: phone=${info.phone}, state=${smsStatus}, msg=${callBackMsg}`)
+    } catch (e: any) {
+      console.warn('[VoiceBox-IoT] 联动确认短信异常:', e.message)
+    }
+  }
+
+  /**
+   * 按键业务回调处理：自动驱动数据库与状态变更
    */
   public async handleKeypressCallback(key: string, raw: any = {}) {
     const cleanKey = key.trim()
     console.log(`[VoiceBox-IoT] 执行专家按键判定逻辑: key=${cleanKey}, 当前呼叫:`, this.currentCall)
 
-    // 无论按 1 还是 0，均立即挂断电话释放信道
+    // 先停录音再挂断，确保完整录下专家按键反馈
     this.hangUp()
 
     let call = this.currentCall
     if (!call) {
-      console.warn('[VoiceBox-IoT] 收到按键回调，尝试匹配最近通知中的抽取/补抽记录...')
       try {
         const [latest] = await pool.query<RowDataPacket[]>(
-          `SELECT id, ei_phone, project_id, rule_id FROM extract_rule_result 
-           WHERE notice_state = 1 AND participate_state IS NULL 
+          `SELECT CAST(id AS CHAR) as id, ei_phone, project_id, rule_id FROM extract_rule_result
+           WHERE notice_state = 1 AND participate_state IS NULL
            ORDER BY last_update_time DESC, id DESC LIMIT 1`
         )
         if (latest && latest[0]) {
@@ -363,10 +560,9 @@ class VoiceBoxService {
             extractRuleResultId: latest[0].id,
             startTime: Date.now()
           }
-          console.log('[VoiceBox-IoT] 成功匹配到最近待确认记录:', call)
         }
       } catch (err: any) {
-        console.warn('[VoiceBox-IoT] 匹配失败:', err.message)
+        console.warn('[VoiceBox-IoT] 匹配待确认记录失败:', err.message)
       }
     }
 
@@ -382,31 +578,27 @@ class VoiceBoxService {
       const participateState = isAgree ? 1 : isReject ? 0 : null
       const remark = isAgree ? '专家按 1 同意参加' : isReject ? '专家按 0/2 放弃参加' : `收到其他按键: ${cleanKey}`
 
-      // 1. 更新抽取结果表 extract_rule_result
       if (call.extractRuleResultId && participateState !== null) {
         await pool.query(
-          `UPDATE extract_rule_result 
-           SET participate_state = ?, notice_state = 2, confirm_date = NOW(), last_update_time = NOW() 
-           WHERE id = ?`,
-          [participateState, call.extractRuleResultId]
+          `UPDATE extract_rule_result
+           SET participate_state = ?, notice_state = 2, confirm_date = NOW(), last_update_time = NOW()
+           WHERE CAST(id AS CHAR) = ?`,
+          [participateState, String(call.extractRuleResultId)]
         )
 
-        // 同意参加：锁定专家 (字段为 if_lock)
         const [resRows] = await pool.query<RowDataPacket[]>(
-          `SELECT ei_id FROM extract_rule_result WHERE id = ?`,
-          [call.extractRuleResultId]
+          `SELECT CAST(ei_id AS CHAR) as ei_id FROM extract_rule_result WHERE CAST(id AS CHAR) = ?`,
+          [String(call.extractRuleResultId)]
         )
         const eiId = resRows[0]?.ei_id
         if (eiId) {
           await pool.query(
-            `UPDATE expert_info_base SET if_lock = ? WHERE id = ?`,
-            [isAgree ? 1 : 0, eiId]
+            `UPDATE expert_info_base SET if_lock = ? WHERE CAST(id AS CHAR) = ?`,
+            [isAgree ? 1 : 0, String(eiId)]
           ).catch(e => console.warn('[VoiceBox-IoT] 更新专家锁定状态失败:', e.message))
-          console.log(`[VoiceBox-IoT] ✅ 专家 (ei_id=${eiId}) 状态已更新为 if_lock=${isAgree ? 1 : 0}`)
         }
       }
 
-      // 2. 更新通知流水表 notice_expert_callback (支持通过 callId 或 extractRuleResultId 兜底更新)
       const [updateCbRes]: any = await pool.query(
         `UPDATE notice_expert_callback
          SET voicekey_callback = ?, remark = ?, last_update_time = NOW()
@@ -417,15 +609,21 @@ class VoiceBoxService {
         await pool.query(
           `UPDATE notice_expert_callback
            SET voicekey_callback = ?, remark = ?, last_update_time = NOW()
-           WHERE extrace_rule_result_id = ?
+           WHERE CAST(extrace_rule_result_id AS CHAR) = ?
            ORDER BY id DESC LIMIT 1`,
-          [JSON.stringify({ keypress: cleanKey, raw }), remark, call.extractRuleResultId]
-        ).catch(() => {})
+          [JSON.stringify({ keypress: cleanKey, raw }), remark, String(call.extractRuleResultId)]
+        )
       }
 
-      console.log(`[VoiceBox-IoT] ✅ 数据库流水更新完毕: callId=${call.callId}, 结果=${remark}`)
+      // 触发按键后联动确认/不参会提醒短信
+      if (call.extractRuleResultId && (isAgree || isReject)) {
+        await this.dispatchPostKeypressSms(call.extractRuleResultId, call.callId, isAgree)
+      }
 
-      // 触发外部等待该通话完成的队列调度器
+      this.activeCalls.delete(call.phone)
+      this.lastCallMeta = { ...call }
+      this.currentCall = null
+
       if (this.callResolutionResolver) {
         const resolver = this.callResolutionResolver
         this.callResolutionResolver = null
@@ -440,25 +638,20 @@ class VoiceBoxService {
         })
       }
     } catch (err: any) {
-      console.error(`[VoiceBox-IoT] 数据库更新异常:`, err.message)
-    } finally {
-      this.currentCall = null
+      console.error('[VoiceBox-IoT] 处理按键回调数据库更新异常:', err.message)
     }
   }
 
-  /**
-   * 阻塞等待当前外呼结束或收到按键回调 (用于队列调度顺序呼叫与 5 秒延时控制)
-   */
   public waitForCallResolution(timeoutMs = 50000): Promise<{ status: 'agreed' | 'rejected' | 'no_response', keypress?: string, reason?: string }> {
     return new Promise((resolve) => {
       this.callResolutionResolver = resolve
       this.callTimeoutTimer = setTimeout(() => {
         if (this.callResolutionResolver) {
-          console.warn('[VoiceBox-IoT] ⏰ 通话等待超时 (50秒未响应)，主动挂机释放信道...')
+          console.warn('[VoiceBox-IoT] ⏰ 通话等待超时 (50秒未响应)，主动停止录音并挂机释放信道...')
           this.hangUp()
-          const resolver = this.callResolutionResolver
           this.callResolutionResolver = null
           this.callTimeoutTimer = null
+          this.lastCallMeta = this.currentCall ? { ...this.currentCall } : this.lastCallMeta
           this.currentCall = null
           resolve({
             status: 'no_response',
@@ -472,7 +665,7 @@ class VoiceBoxService {
   /**
    * 发起拨号呼叫
    */
-  public async dial(phone: string, meta?: { extractRuleResultId?: number, callId?: string, audioUrl?: string, audioFileName?: string }): Promise<{ success: boolean, callId: string, message: string }> {
+  public async dial(phone: string, meta?: { extractRuleResultId?: string | number, callId?: string, audioUrl?: string, audioFileName?: string }): Promise<{ success: boolean, callId: string, message: string }> {
     const cleanPhone = phone.replace(/^\+86/, '').trim()
     const callId = meta?.callId || `vb-${Date.now()}-${Math.floor(Math.random() * 10000)}`
 
@@ -493,20 +686,18 @@ class VoiceBoxService {
       startTime: Date.now()
     }
     this.currentCall = callMeta
+    this.lastCallMeta = { ...callMeta }
     this.activeCalls.set(cleanPhone, callMeta)
 
     console.log(`[VoiceBox-IoT] 📞 发起外呼: 手机号=${cleanPhone}, 设备号=${this.devicename}, 音频=${callMeta.audioFileName || 'expert_notice.wav'}, callId=${callId}`)
 
-    // 1. 发起拨号呼叫
-    const dialPayload = {
+    this.sendWsJson({
       command: 'Dial_Multi',
       arguments: {
         phone: cleanPhone,
         devicename: this.devicename
       }
-    }
-
-    this.sendWsJson(dialPayload)
+    })
 
     return {
       success: true,
@@ -515,22 +706,32 @@ class VoiceBoxService {
     }
   }
 
+  private sendCheckAudioDownload(fileName: string) {
+    console.log(`[VoiceBox-IoT] 🔍 下发 CheckAudioDownload 校验文件状态: content=${fileName}`)
+    this.sendWsJson({
+      command: 'CheckAudioDownload',
+      arguments: {
+        content: fileName,
+        devicename: this.devicename
+      }
+    })
+  }
+
   /**
-   * 触发语音盒子将通知音频下载至盒子内部存储 (/mnt/webaudiodownload/)
-   * 对齐原工程两阶段确认机制: audiodownload (content传MD5) -> 延时 -> CheckAudioDownload
+   * 异步非阻塞触发盒子下载音频（供设备初始化与手动调试）
    */
   public downloadNoticeAudio(customFileName = 'expert_notice.wav', customUrl?: string, customMd5?: string) {
     const port = process.env.PORT || 8080
     const defaultHost = getBoxHostIp()
-    const audioUrl = customUrl || (process.env.VOICEBOX_AUDIO_URL ? process.env.VOICEBOX_AUDIO_URL.replace(/[^/]+$/, customFileName) : `http://${defaultHost}:${port}/uploads/audio/${customFileName}`)
-    
-    // 计算本地音频文件 MD5 (原厂硬件固件校验规则)
-    let md5 = customMd5 || '4424b72e4797d8cd5b14b95cc6614193'
+    const audioUrl = customUrl || (process.env.VOICEBOX_AUDIO_URL
+      ? process.env.VOICEBOX_AUDIO_URL.replace(/[^/]+$/, customFileName)
+      : `http://${defaultHost}:${port}/uploads/audio/${customFileName}`)
+
+    let md5 = customMd5 || ''
     try {
       const localFilePath = path.join(process.cwd(), 'uploads/audio', customFileName)
-      if (fs.existsSync(localFilePath)) {
-        const fileBuf = fs.readFileSync(localFilePath)
-        md5 = crypto.createHash('md5').update(fileBuf).digest('hex')
+      if (!md5 && fs.existsSync(localFilePath)) {
+        md5 = crypto.createHash('md5').update(fs.readFileSync(localFilePath)).digest('hex')
       }
     } catch (e: any) {
       console.warn('[VoiceBox-IoT] 计算音频 MD5 异常:', e.message)
@@ -546,28 +747,137 @@ class VoiceBoxService {
       }
     })
 
-    // 延时 4 秒后主动向盒子校验下载状态 CheckAudioDownload (原工程标准)
     setTimeout(() => {
-      console.log(`[VoiceBox-IoT] 🔍 2. 下发 CheckAudioDownload 校验文件状态: content=${customFileName}`)
-      this.sendWsJson({
-        command: 'CheckAudioDownload',
-        arguments: {
-          content: customFileName,
-          devicename: this.devicename
-        }
-      })
-    }, 4000)
+      if (this.isConnected && this.isHandshaked) {
+        this.sendCheckAudioDownload(customFileName)
+      }
+    }, 2500)
   }
 
   /**
-   * 接通后播放通知语音
-   * 优先播放当前外呼的专属动态语音，若无则播放通用 expert_notice.wav
+   * 两阶段确认下载：下发 audiodownload -> 等待 CheckAudioDownload 确认成功后 resolve(true)
+   * 对齐原 Java VoiceListener -> CheckAudioDownloadEvent 时序，避免音频尚未下载完就拨号
    */
+  public downloadNoticeAudioAndWait(customFileName = 'expert_notice.wav', customUrl?: string, customMd5?: string, timeoutMs = 8000): Promise<boolean> {
+    if (!this.isConnected || !this.isHandshaked) {
+      return Promise.resolve(false)
+    }
+
+    return new Promise((resolve) => {
+      const existing = this.pendingAudioChecks.get(customFileName)
+      if (existing) {
+        clearTimeout(existing.timer)
+        if (existing.checkTimer) clearTimeout(existing.checkTimer)
+        existing.resolve(false)
+        this.pendingAudioChecks.delete(customFileName)
+      }
+
+      const timer = setTimeout(() => {
+        const p = this.pendingAudioChecks.get(customFileName)
+        if (p) {
+          if (p.checkTimer) clearTimeout(p.checkTimer)
+          this.pendingAudioChecks.delete(customFileName)
+          console.warn(`[VoiceBox-IoT] ⚠️ 音频 ${customFileName} 下载校验超时 (${timeoutMs}ms)，继续后续拨号流程`)
+          p.resolve(false)
+        }
+      }, timeoutMs)
+
+      this.pendingAudioChecks.set(customFileName, {
+        fileName: customFileName,
+        resolve,
+        timer,
+        attempts: 1
+      })
+
+      this.downloadNoticeAudio(customFileName, customUrl, customMd5)
+    })
+  }
+
+  /**
+   * 开启双向通话录音 (StartRecord_Multi)
+   */
+  public startRecord() {
+    if (!this.isConnected || !this.isHandshaked) return false
+    this.isRecording = true
+    if (this.currentCall) {
+      this.currentCall.recordingStarted = true
+      pool.query(
+        `UPDATE notice_expert_callback SET record_state = 1, last_update_time = NOW() WHERE call_id = ?`,
+        [this.currentCall.callId]
+      ).catch(() => {})
+    }
+    console.log(`[VoiceBox-IoT] 🎙️ 下发开始通话录音指令: StartRecord_Multi (devicename=${this.devicename})`)
+    this.sendWsJson({
+      command: 'StartRecord_Multi',
+      arguments: {
+        devicename: this.devicename
+      }
+    })
+    return true
+  }
+
+  /**
+   * 停止通话录音并要求盒子转码为 MP3 (StopRecord_Multi)
+   */
+  public stopRecord(convertToMp3 = true) {
+    if (!this.isConnected || !this.isHandshaked) return false
+    this.isRecording = false
+    console.log(`[VoiceBox-IoT] ⏹️ 下发停止录音指令: StopRecord_Multi (isconverttomp3=${convertToMp3})`)
+    this.sendWsJson({
+      command: 'StopRecord_Multi',
+      arguments: {
+        devicename: this.devicename,
+        isconverttomp3: convertToMp3 ? 'true' : 'false'
+      }
+    })
+    return true
+  }
+
+  /**
+   * 下发 UploadFile 指令让硬件盒子把刚录完的通话录音 HTTP POST 上传回本服务端
+   */
+  public triggerRecordUpload(boxFilePath: string, meta?: { callId?: string; extractRuleResultId?: string | number; phone?: string }) {
+    if (!this.isConnected || !this.isHandshaked) return false
+    const port = process.env.PORT || 8080
+    const host = getBoxHostIp()
+    const uploadUrl = process.env.VOICEBOX_RECORD_UPLOAD_URL || `http://${host}:${port}/etbApi/expert-notice/recording/upload`
+    const targetMeta = meta || this.currentCall || this.lastCallMeta
+    const diykey = 'callId,extractRuleResultId,phone'
+    const diyvalue = `${targetMeta?.callId || ''},${targetMeta?.extractRuleResultId || ''},${targetMeta?.phone || ''}`
+
+    console.log(`[VoiceBox-IoT] ☁️ 下发盒子录音上传指令: UploadFile -> ${uploadUrl}, file=${boxFilePath}`)
+    this.sendWsJson({
+      command: 'UploadFile',
+      arguments: {
+        url: uploadUrl,
+        file: boxFilePath,
+        diykey,
+        diyvalue
+      }
+    })
+    return true
+  }
+
+  /**
+   * 通过硬件语音盒子 SIM 卡发送短信 (SendSMS)
+   */
+  public sendSms(phone: string, content: string): boolean {
+    if (!this.isConnected || !this.isHandshaked) return false
+    const cleanPhone = phone.replace(/^\+86/, '').trim()
+    console.log(`[VoiceBox-IoT] ✉️ 下发盒子硬件短信指令: SendSMS -> ${cleanPhone}`)
+    this.sendWsJson({
+      command: 'SendSMS',
+      arguments: {
+        phone: cleanPhone,
+        content
+      }
+    })
+    return true
+  }
+
   private playNoticeAudio() {
     const audioContent = this.currentCall?.audioFileName || 'expert_notice.wav'
     console.log(`[VoiceBox-IoT] 🔊 发送播音指令: PlayStartRecord_Multi, devicename=${this.devicename}, content=${audioContent}`)
-
-    // 下发 PlayStartRecord_Multi 指令 (原系统标准指令，content 仅传文件名)
     this.sendWsJson({
       command: 'PlayStartRecord_Multi',
       arguments: {
@@ -577,23 +887,19 @@ class VoiceBoxService {
     })
   }
 
-  /**
-   * 挂断当前通话
-   */
   public hangUp() {
+    if (this.isRecording) {
+      this.stopRecord(true)
+    }
     console.log(`[VoiceBox-IoT] 📴 发送挂断电话指令...`)
-    const hangupPayload = {
+    this.sendWsJson({
       command: 'HangUp_Multi',
       arguments: {
         devicename: this.devicename
       }
-    }
-    this.sendWsJson(hangupPayload)
+    })
   }
 
-  /**
-   * 发送 WebSocket 文本帧（客户端必须做 Masking 掩码）
-   */
   private sendWsJson(data: any) {
     this.sendWsRaw(JSON.stringify(data))
   }
@@ -628,6 +934,7 @@ class VoiceBoxService {
     return {
       connected: this.isConnected,
       handshaked: this.isHandshaked,
+      isRecording: this.isRecording,
       host: this.host,
       port: this.port,
       devicename: this.devicename,

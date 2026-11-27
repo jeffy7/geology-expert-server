@@ -13,9 +13,11 @@ import dictToolsRoutes from './routes/dictTools'
 import expertNoticeRoutes from './routes/expertNotice'
 import systemRoutes from './routes/system'
 import { initRbacDatabase } from './services/rbacService'
+import { initVoiceRecordingSchema } from './services/voiceSchemaBootstrap'
 import { successResponse, errorResponse } from './types'
 import { vmsConfig } from './services/vms'
 import { voiceBoxService } from './services/voiceBox'
+import { ttsService } from './services/tts'
 
 dotenv.config()
 
@@ -88,7 +90,9 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
 app.listen(PORT, '0.0.0.0', async () => {
   await testDbConnection()
   await initRbacDatabase()
-  if (vmsConfig.channel === 'voicebox') {
+  await initVoiceRecordingSchema()
+  await ttsService.ensureDefaultNoticeAudio()
+  if (vmsConfig.channel === 'voicebox' && vmsConfig.voiceBox.enabled) {
     voiceBoxService.start()
   }
   console.log(`=======================================================`)

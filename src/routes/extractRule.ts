@@ -727,10 +727,10 @@ const handleCoreExtract = async (req: any, res: any) => {
     }
 
     // 3. 构建回避与候选人过滤名单
-    // 3.1 排除本项目已抽取的专家
+    // 3.1 排除本项目历史上已抽取过的所有专家（包含已回避、已拒绝、已确认，严格对齐原 Java getEiIdsByPId，防止已回避专家被再次抽回）
     const [existingRes] = await pool.query<RowDataPacket[]>(
-      `SELECT DISTINCT ei_id FROM extract_rule_result WHERE project_id = ? AND (avoidance_flag IS NULL OR avoidance_flag = 0)`,
-      [pId]
+      `SELECT DISTINCT ei_id FROM extract_rule_result WHERE CAST(project_id AS CHAR) = ?`,
+      [String(pId)]
     )
     const excludeEiIds: string[] = existingRes.map(r => String(r.ei_id)).filter(Boolean)
 
@@ -761,58 +761,17 @@ const handleCoreExtract = async (req: any, res: any) => {
       baseParams.push(...excludeEiIds)
     }
 
-    // 4. 组装抽取目标组与人数
-    const isSupplement = rule.event_type === 2
+    // 4. 组装抽取目标组与按专业条件项精准计算净缺额（对齐原 Java ExtractManagerImpl.initExtract）
+    const isSupplement = Number(rule.event_type) === 2
     let needLeader = !groupId || groupId === '1'
     let needMember = !groupId || groupId === '2'
 
-    let leaderNum = Number(snapshot?.leaderNum || 1)
+    const targetLeaderNum = Number(snapshot?.leaderNum || 1)
     const leaderMajor = snapshot?.leaderMajor || ''
     const leaderArea = snapshot?.leaderArea || ''
-    const memberMajors: any[] = snapshot?.memberMajors || [{ major: '地质矿产', num: 4 }]
-    let suppMissingMember = 0
-
-    if (isSupplement) {
-      // 查找本项目下所有被回避的专家
-      const [avoidedList] = await pool.query<RowDataPacket[]>(
-        `SELECT condition_key, IF(condition_key LIKE '%leader%' OR condition_key LIKE '%Leader%', 1, 2) as leader
-         FROM extract_rule_result WHERE CAST(project_id AS CHAR) = ? AND avoidance_flag = 1`,
-        [String(pId)]
-      )
-      // 查找本次补抽已抽出且未明确拒绝参会的有效专家
-      const [curSuppList] = await pool.query<RowDataPacket[]>(
-        `SELECT condition_key, IF(condition_key LIKE '%leader%' OR condition_key LIKE '%Leader%', 1, 2) as leader
-         FROM extract_rule_result 
-         WHERE CAST(project_id AS CHAR) = ? AND CAST(rule_id AS CHAR) = ?
-           AND COALESCE(participate_state, -1) != 0 AND COALESCE(avoidance_flag, 0) = 0`,
-        [String(pId), String(ruleId)]
-      )
-
-      const avoidLeaderCnt = avoidedList.filter(r => r.leader === 1).length
-      const avoidMemberCnt = avoidedList.filter(r => r.leader === 2).length
-
-      const suppLeaderCnt = curSuppList.filter(r => r.leader === 1).length
-      const suppMemberCnt = curSuppList.filter(r => r.leader === 2).length
-
-      const needSuppLeader = Math.max(0, avoidLeaderCnt - suppLeaderCnt)
-      const needSuppMember = Math.max(0, avoidMemberCnt - suppMemberCnt)
-
-      needLeader = needSuppLeader > 0
-      leaderNum = needSuppLeader
-      needMember = needSuppMember > 0
-      suppMissingMember = needSuppMember
-
-      // 若都为0且尚未补抽过任何专家，默认补抽 1 位回避角色的专家
-      if (!needLeader && !needMember && curSuppList.length === 0) {
-        if (avoidLeaderCnt > 0) {
-          needLeader = true
-          leaderNum = 1
-        } else {
-          needMember = true
-          suppMissingMember = 1
-        }
-      }
-    }
+    const memberMajors: any[] = Array.isArray(snapshot?.memberMajors) && snapshot.memberMajors.length > 0
+      ? snapshot.memberMajors
+      : [{ major: '地质矿产', num: 4 }]
 
     const getMajorLabel = (m: string) => {
       const dict: Record<string, string> = {
@@ -824,19 +783,82 @@ const handleCoreExtract = async (req: any, res: any) => {
       return dict[m] || m || '评审专家'
     }
 
+    // 4.0 统计全项目有效已确认人数 + 当前轮次待确认人数（天然支持初次续抽、第1次/第2次/第N次补抽，永不重复累加已补平的历史回避名额）
+    const [validLeaderRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) as cnt FROM extract_rule_result
+       WHERE CAST(project_id AS CHAR) = ?
+         AND (condition_key LIKE '%leader%' OR condition_key LIKE '%Leader%')
+         AND COALESCE(avoidance_flag, 0) = 0
+         AND (participate_state = 1 OR (CAST(rule_id AS CHAR) = ? AND participate_state IS NULL))`,
+      [String(pId), String(ruleId)]
+    )
+    const satisfiedLeader = Number(validLeaderRows[0]?.cnt || 0)
+    const leaderDeficit = Math.max(0, targetLeaderNum - satisfiedLeader)
+
+    // 按专业条件项精确统计组员已满足人数与各专业净缺额
+    const [validCrewRows] = await pool.query<RowDataPacket[]>(
+      `SELECT condition_key, ei_majors FROM extract_rule_result
+       WHERE CAST(project_id AS CHAR) = ?
+         AND (condition_key NOT LIKE '%leader%' AND condition_key NOT LIKE '%Leader%')
+         AND COALESCE(avoidance_flag, 0) = 0
+         AND (participate_state = 1 OR (CAST(rule_id AS CHAR) = ? AND participate_state IS NULL))`,
+      [String(pId), String(ruleId)]
+    )
+    const slotTargets = memberMajors.map((m: any) => Math.max(0, Number(m.num || 1)))
+    const slotSatisfied = memberMajors.map(() => 0)
+    const legacyCrewRows: RowDataPacket[] = []
+
+    for (const r of validCrewRows) {
+      const ck = String(r.condition_key || '')
+      const idxMatch = ck.match(/(?:crew|crewSupplement)_(\d+)$/i)
+      if (idxMatch) {
+        const idx = Number(idxMatch[1])
+        if (idx >= 0 && idx < slotSatisfied.length) {
+          slotSatisfied[idx] += 1
+          continue
+        }
+      }
+      legacyCrewRows.push(r)
+    }
+
+    // 兼容历史未带索引后缀的 'crew' / 'crewSupplement' 记录：按专业名优先归槽，其次顺序兜底
+    for (const r of legacyCrewRows) {
+      const majorsText = String(r.ei_majors || '')
+      let matchedIdx = -1
+      for (let i = 0; i < memberMajors.length; i++) {
+        if (slotSatisfied[i] >= slotTargets[i]) continue
+        const mCode = String(memberMajors[i]?.major || '')
+        const mLabel = getMajorLabel(mCode)
+        if (mCode && (majorsText.includes(mCode) || majorsText.includes(mLabel))) {
+          matchedIdx = i
+          break
+        }
+      }
+      if (matchedIdx === -1) {
+        matchedIdx = slotSatisfied.findIndex((cnt, i) => cnt < slotTargets[i])
+      }
+      if (matchedIdx !== -1) {
+        slotSatisfied[matchedIdx] += 1
+      }
+    }
+
+    const slotDeficits = slotTargets.map((target, i) => Math.max(0, target - slotSatisfied[i]))
+    const totalCrewDeficit = slotDeficits.reduce((s, d) => s + d, 0)
+
+    if (isSupplement) {
+      needLeader = (!groupId || groupId === '1') && leaderDeficit > 0
+      needMember = (!groupId || groupId === '2') && totalCrewDeficit > 0
+      if (!needLeader && !needMember) {
+        return res.json({ code: -1, msg: '本项目各专业评审专家人数均已满足（或已抽出待确认），无需重复补抽！' })
+      }
+    }
+
     const newlyExtractedResults: any[] = []
     const now = new Date()
 
-    // 4.1 抽取组长 (支持首次抽取与不足额补抽)
+    // 4.1 抽取组长 (支持首次抽取与不足额精准补抽)
     if (needLeader) {
-      // 检查是否已有确认同意参会的组长
-      const [agreedL] = await pool.query<RowDataPacket[]>(
-        `SELECT COUNT(*) as cnt FROM extract_rule_result 
-         WHERE (project_id = ? OR rule_id = ?) AND (condition_key LIKE '%leader%' OR condition_key LIKE '%Leader%') AND participate_state = 1 AND COALESCE(avoidance_flag, 0) = 0`,
-        [pId, ruleId]
-      )
-      const confirmedLeader = Number(agreedL[0]?.cnt || 0)
-      if (confirmedLeader >= leaderNum) {
+      if (leaderDeficit <= 0) {
         if (groupId === '1') {
           return res.json({ code: -1, msg: '评审组长已确认同意参会，无需补抽！' })
         }
@@ -868,14 +890,14 @@ const handleCoreExtract = async (req: any, res: any) => {
           `SELECT b.* FROM expert_info_base b
            WHERE ${leaderWhere}
            ORDER BY (CASE WHEN COALESCE(b.leader, 2) = 1 THEN 0 ELSE 1 END), RAND() LIMIT ?`,
-          [...leaderParams, leaderNum]
+          [...leaderParams, leaderDeficit]
         )
 
         // 严格遵循原 Java 系统逻辑：候选人池不足即刻阻断报错，禁止滥抽 Fallback
-        if (leaderCandidates.length < leaderNum) {
+        if (leaderCandidates.length < leaderDeficit) {
           return res.json({
             code: -1,
-            msg: `【${getMajorLabel(leaderMajor)}】候选专家池不足，无法补抽 (缺少 ${leaderNum - leaderCandidates.length} 人)`
+            msg: `【${getMajorLabel(leaderMajor)}】候选专家池不足，无法补抽 (缺少 ${leaderDeficit - leaderCandidates.length} 人)`
           })
         }
 
@@ -899,28 +921,18 @@ const handleCoreExtract = async (req: any, res: any) => {
       }
     }
 
-    // 4.2 抽取组员 (支持首次抽取与按缺额人数智能补抽)
+    // 4.2 抽取组员 (支持首次抽取与按专业条件项精准补齐净缺额)
     if (needMember) {
-      // 检查当前已有多少组员确认同意参会
-      const [agreedM] = await pool.query<RowDataPacket[]>(
-        `SELECT COUNT(*) as cnt FROM extract_rule_result 
-         WHERE (project_id = ? OR rule_id = ?) AND (condition_key NOT LIKE '%leader%' AND condition_key NOT LIKE '%Leader%') AND participate_state = 1 AND COALESCE(avoidance_flag, 0) = 0`,
-        [pId, ruleId]
-      )
-      const confirmedMember = Number(agreedM[0]?.cnt || 0)
-      const totalTargetMember = memberMajors.reduce((sum: number, it: any) => sum + Number(it.num || 1), 0)
-      const missingTotal = isSupplement ? (suppMissingMember || 1) : (totalTargetMember - confirmedMember)
-
-      if (missingTotal <= 0) {
+      if (totalCrewDeficit <= 0) {
         if (groupId === '2') {
           return res.json({ code: -1, msg: '评审组员已全额确认同意参会，无需补抽！' })
         }
       } else {
-        // 计算本次实际抽取的总缺额配额
-        let remainingNeed = missingTotal
-        for (const m of memberMajors) {
-          if (remainingNeed <= 0) break
-          const mNum = Math.min(Number(m.num || 1), remainingNeed)
+        for (let idx = 0; idx < memberMajors.length; idx++) {
+          const mNum = slotDeficits[idx]
+          if (mNum <= 0) continue
+
+          const m = memberMajors[idx]
           const mMajor = m.major || ''
           const mArea = m.areas || m.area || ''
           let mWhere = baseWhere
@@ -962,7 +974,7 @@ const handleCoreExtract = async (req: any, res: any) => {
           if (crewCandidates.length < mNum) {
             return res.json({
               code: -1,
-              msg: `【${getMajorLabel(mMajor)}】专家库候选池不足，无法补齐缺额！`
+              msg: `【${getMajorLabel(mMajor)}】专家库候选池不足，无法补齐缺额 (缺少 ${mNum - crewCandidates.length} 人)！`
             })
           }
 
@@ -975,14 +987,13 @@ const handleCoreExtract = async (req: any, res: any) => {
                 notice_state, participate_state
               ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, NOW(), 0, NULL)`,
               [
-                resId, pId, ruleId, Date.now() + 2, isSupplement ? 'crewSupplement' : 'crew', cand.id, cand.id_number || '150101198502020022',
+                resId, pId, ruleId, Date.now() + 2 + idx, isSupplement ? `crewSupplement_${idx}` : `crew_${idx}`, cand.id, cand.id_number || '150101198502020022',
                 cand.ei_name, cand.ent_name || '自治区地质勘查研究所', cand.phone || cand.account || '13947130000',
                 cand.rank_name || '高级工程师', cand.study_major_name || mMajor || '矿产普查'
               ]
             )
             excludeEiIds.push(String(cand.id))
-            newlyExtractedResults.push({ id: resId, name: cand.ei_name, role: '组员' })
-            remainingNeed -= 1
+            newlyExtractedResults.push({ id: resId, name: cand.ei_name, role: '组员', major: getMajorLabel(mMajor) })
           }
         }
       }
@@ -1180,13 +1191,27 @@ router.post('/extractActive/avoidance', async (req, res) => {
       return res.status(400).json(errorResponse('缺少必须的项目ID或回避专家列表'))
     }
 
-    // 1. 检查是否存在待完成的补抽规则
-    const [existingSext] = await pool.query<RowDataPacket[]>(
-      `SELECT CAST(id AS CHAR) as id FROM extract_rule WHERE project_id = ? AND event_type = 2 AND extract_state = 0 LIMIT 1`,
-      [projectId]
+    // 0. 校验项目未完结（对齐 Java SextManagerImpl.avoidanceV2）
+    const [projRows] = await pool.query<RowDataPacket[]>(
+      `SELECT complete_status FROM project WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+      [String(projectId)]
     )
+    if (Number(projRows[0]?.complete_status) === 1) {
+      return res.status(400).json(errorResponse('当前项目已完成，不可再回避专家！'))
+    }
 
-    let sextRuleId = existingSext[0]?.id
+    // 1. 校验是否存在尚未完成的补抽规则
+    const [unfinishedSext] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as id, extract_state FROM extract_rule
+       WHERE CAST(project_id AS CHAR) = ? AND event_type = 2 AND extract_state != 2
+       ORDER BY id DESC LIMIT 1`,
+      [String(projectId)]
+    )
+    if (unfinishedSext.length > 0 && Number(unfinishedSext[0].extract_state) === 1) {
+      return res.status(400).json(errorResponse('您还有未完成的补抽，请先补抽完毕再次回避专家！'))
+    }
+
+    let sextRuleId = unfinishedSext[0]?.id
     if (!sextRuleId) {
       sextRuleId = Date.now().toString()
       await pool.query(
@@ -1202,17 +1227,17 @@ router.post('/extractActive/avoidance', async (req, res) => {
       ).catch(() => {})
     }
 
-    // 2. 更新被回避专家的抽取记录，并关联 sext_rule_id
+    // 2. 更新被回避专家的抽取记录，并关联 sext_rule_id（每人独立写入回避原因）
     for (const q of querys) {
       const eiId = q.eiId || q.id
-      const reason = q.reason || q.avoidanceRemark || '项目方申请回避'
+      const reason = String(q.reason || q.avoidanceRemark || '').trim() || '项目方申请回避'
       await pool.query(
         `UPDATE extract_rule_result
          SET avoidance_flag = 1, participate_state = 2, avoidance_remark = ?, avoidance_time = NOW(), sext_rule_id = ?
-         WHERE (project_id = ? OR rule_id = ?) AND ei_id = ?`,
-        [reason, sextRuleId, projectId, projectId, eiId]
+         WHERE (CAST(project_id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ?) AND CAST(ei_id AS CHAR) = ?`,
+        [reason, sextRuleId, String(projectId), String(projectId), String(eiId)]
       )
-      await pool.query(`UPDATE expert_info_base SET if_lock = 0 WHERE id = ?`, [eiId]).catch(() => {})
+      await pool.query(`UPDATE expert_info_base SET if_lock = 0 WHERE CAST(id AS CHAR) = ?`, [String(eiId)]).catch(() => {})
     }
 
     res.json(successResponse({ sextRuleId }, '专家回避登记成功，已初始化项目补抽！'))

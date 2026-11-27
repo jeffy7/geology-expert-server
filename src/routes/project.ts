@@ -181,55 +181,106 @@ router.post('/save', async (req, res) => {
   }
 })
 
-// 4. 保存回避专家穿梭框设置 POST /etbApi/project/saveAvoidExperts
+// 4. 保存回避专家穿梭框设置 POST /etbApi/project/saveAvoidExperts (支持每位专家独立填写回避原因)
 router.post('/saveAvoidExperts', async (req, res) => {
   try {
     const targetProjectId = req.body.projectId || req.body.ruleId || req.body.id
-    const { avoidExpertIds = [] } = req.body
+    const { avoidExpertIds = [], avoidItems = [] } = req.body
     if (!targetProjectId) {
       res.status(400).json(errorResponse('项目ID必填', 400))
       return
     }
 
-    // 先删除已有的回避设置
-    await pool.query('DELETE FROM biz_project_avoid_expert WHERE project_id = ?', [targetProjectId])
+    // 校验项目未完结（对齐原 Java SextManagerImpl.avoidanceV2）
+    const [projRows] = await pool.query<RowDataPacket[]>(
+      `SELECT complete_status FROM project WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+      [String(targetProjectId)]
+    )
+    if (Number(projRows[0]?.complete_status) === 1) {
+      res.status(400).json(errorResponse('当前项目已完成，不可再回避专家！', 400))
+      return
+    }
 
-    // 重新写入 biz_project_avoid_expert 配置表
-    if (avoidExpertIds.length > 0) {
-      const values = avoidExpertIds.map((eid: any) => [targetProjectId, eid])
-      await pool.query('INSERT INTO biz_project_avoid_expert (project_id, expert_id) VALUES ?', [values])
+    // 统一归一化回避明细（兼容旧入参 avoidExpertIds 与新入参 avoidItems: [{ eiId, reason }]）
+    const normalizedItems: Array<{ eiId: string; reason: string }> =
+      Array.isArray(avoidItems) && avoidItems.length > 0
+        ? avoidItems
+            .filter((it: any) => it && (it.eiId || it.id))
+            .map((it: any) => ({
+              eiId: String(it.eiId || it.id),
+              reason: String(it.reason || it.avoidanceRemark || '').trim() || '立项人设置回避'
+            }))
+        : (Array.isArray(avoidExpertIds) ? avoidExpertIds : []).map((eid: any) => ({
+            eiId: String(eid),
+            reason: '立项人设置回避'
+          }))
 
-      // 联动核心抽取结果表 extract_rule_result：将被选中的专家标记为已回避
-      await pool.query(
-        `UPDATE extract_rule_result 
-         SET avoidance_flag = 1, avoidance_time = NOW(), avoidance_remark = '立项人设置回避'
-         WHERE (project_id = ? OR rule_id = ?) AND ei_id IN (?)`,
-        [targetProjectId, targetProjectId, avoidExpertIds]
+    const normalizedIds = normalizedItems.map(i => i.eiId)
+
+    // 查询本项目已经标记过回避的专家，区分“本次新增回避”与“历史已回避”
+    const [alreadyAvoidRows] = await pool.query<RowDataPacket[]>(
+      `SELECT DISTINCT CAST(ei_id AS CHAR) as eiId FROM extract_rule_result
+       WHERE (CAST(project_id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ?) AND avoidance_flag = 1`,
+      [String(targetProjectId), String(targetProjectId)]
+    )
+    const alreadyAvoidSet = new Set(alreadyAvoidRows.map(r => String(r.eiId)))
+    const newlyAvoidItems = normalizedItems.filter(it => !alreadyAvoidSet.has(it.eiId))
+
+    // 若存在新增回避，检查是否有正在进行中的未完成补抽（extract_state = 1 时阻断）
+    let sextRuleId: string | null = null
+    if (newlyAvoidItems.length > 0) {
+      const [unfinishedSext] = await pool.query<RowDataPacket[]>(
+        `SELECT CAST(id AS CHAR) as id, extract_state FROM extract_rule
+         WHERE CAST(project_id AS CHAR) = ? AND event_type = 2 AND extract_state != 2
+         ORDER BY id DESC LIMIT 1`,
+        [String(targetProjectId)]
       )
+      if (unfinishedSext.length > 0 && Number(unfinishedSext[0].extract_state) === 1) {
+        res.status(400).json(errorResponse('您还有未完成的补抽，请先补抽完毕再次回避专家！', 400))
+        return
+      }
 
-      // 自动检查并生成补抽待办
-      const [existingSext] = await pool.query<RowDataPacket[]>(
-        `SELECT id FROM extract_rule WHERE project_id = ? AND event_type = 2 AND extract_state = 0 LIMIT 1`,
-        [targetProjectId]
-      )
-      if (existingSext.length === 0) {
+      sextRuleId = unfinishedSext[0]?.id || Date.now().toString()
+      if (!unfinishedSext[0]?.id) {
         await pool.query(
           `INSERT INTO extract_rule (id, project_id, event_type, audit_state, extract_state, insert_time)
            VALUES (?, ?, 2, 1, 0, NOW())`,
-          [Date.now().toString(), targetProjectId]
+          [sextRuleId, targetProjectId]
         )
+        await pool.query(
+          `INSERT INTO extract_rule_apply_snapshot (id, project_id, rule_id, event_type, audit_state, insert_time)
+           VALUES (?, ?, ?, 2, 1, NOW())`,
+          [Date.now().toString(), targetProjectId, sextRuleId]
+        ).catch(() => {})
       }
-    } else {
-      // 若清空了回避列表，将该项目未补抽的回避状态重置
+    }
+
+    // 同步更新 biz_project_avoid_expert 配置表
+    await pool.query('DELETE FROM biz_project_avoid_expert WHERE project_id = ?', [targetProjectId]).catch(() => {})
+    if (normalizedIds.length > 0) {
+      const values = normalizedIds.map((eid: any) => [targetProjectId, eid])
+      await pool.query('INSERT INTO biz_project_avoid_expert (project_id, expert_id) VALUES ?', [values]).catch(() => {})
+
+      // 为本次新增回避的专家逐人落库回避原因、关联补抽单并解锁专家账号
+      for (const item of newlyAvoidItems) {
+        await pool.query(
+          `UPDATE extract_rule_result
+           SET avoidance_flag = 1, participate_state = 2, avoidance_time = NOW(), avoidance_remark = ?, sext_rule_id = ?
+           WHERE (CAST(project_id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ?) AND CAST(ei_id AS CHAR) = ?`,
+          [item.reason, sextRuleId, String(targetProjectId), String(targetProjectId), item.eiId]
+        )
+        await pool.query(`UPDATE expert_info_base SET if_lock = 0 WHERE CAST(id AS CHAR) = ?`, [item.eiId]).catch(() => {})
+      }
+    } else if (alreadyAvoidSet.size === 0) {
       await pool.query(
-        `UPDATE extract_rule_result 
+        `UPDATE extract_rule_result
          SET avoidance_flag = 0, avoidance_time = NULL, avoidance_remark = NULL
-         WHERE (project_id = ? OR rule_id = ?)`,
-        [targetProjectId, targetProjectId]
+         WHERE (CAST(project_id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ?)`,
+        [String(targetProjectId), String(targetProjectId)]
       )
     }
 
-    res.json(successResponse({ count: avoidExpertIds.length }, '专家回避设置已成功更新生效！'))
+    res.json(successResponse({ count: normalizedIds.length, newlyAdded: newlyAvoidItems.length, sextRuleId }, '专家回避设置已成功更新生效！'))
   } catch (error: any) {
     res.status(500).json(errorResponse(error.message || '保存回避专家失败'))
   }

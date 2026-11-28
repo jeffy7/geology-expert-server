@@ -2427,18 +2427,23 @@ router.post('/expertInfoBase/chooseList', async (req, res) => {
 // 16. 手动指定模式 / 回避专家查询 POST /etbApi/expert-system/expertInfoBase/getManualListByParam
 router.post('/expertInfoBase/getManualListByParam', async (req, res) => {
   try {
-    const { eiNameOrIdNumber = '', ifLeader = false, majorCodeList = [] } = req.body
-    let whereClause = "e.del_flag = '0' OR e.del_flag IS NULL"
+    const { eiNameOrIdNumber = '', ifLeader = false, majorCodeList = [], ids = [] } = req.body
+    let whereClause = "(e.del_flag = '0' OR e.del_flag IS NULL)"
     const params: any[] = []
 
+    if (Array.isArray(ids) && ids.length > 0) {
+      whereClause += ` AND CAST(e.id AS CHAR) IN (${ids.map(() => '?').join(',')})`
+      params.push(...ids.map(String))
+    }
+
     if (eiNameOrIdNumber) {
-      whereClause += ' AND (e.ei_name LIKE ? OR e.id_number LIKE ? OR e.ent_name LIKE ?)'
-      params.push(`%${eiNameOrIdNumber}%`, `%${eiNameOrIdNumber}%`, `%${eiNameOrIdNumber}%`)
+      whereClause += ' AND (e.ei_name LIKE ? OR e.id_number LIKE ? OR e.ent_name LIKE ? OR CAST(e.id AS CHAR) = ?)'
+      params.push(`%${eiNameOrIdNumber}%`, `%${eiNameOrIdNumber}%`, `%${eiNameOrIdNumber}%`, String(eiNameOrIdNumber))
     }
 
     const [rows]: any = await pool.query(
       `SELECT 
-        e.id, 
+        CAST(e.id AS CHAR) as id, 
         e.ei_name as eiName, 
         e.sex, 
         e.id_number as idNumber, 

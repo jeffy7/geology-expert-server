@@ -1015,9 +1015,9 @@ router.get('/expertInfoLeave/:id', async (req, res) => {
         DATE_FORMAT(IFNULL(l.apply_time, l.insert_time), '%Y-%m-%d %H:%i') as applyTime,
         DATE_FORMAT(IFNULL(l.insert_time, l.apply_time), '%Y-%m-%d %H:%i') as insertTime,
         l.extend_num as extendNum,
-        IFNULL(l.leave_lose_remark, '假期时间到') as leaveLoseRemark,
-        IFNULL(b.ei_name, '杨文华') as eiName,
-        IFNULL(b.phone, '13848102768') as eiPhone
+        IFNULL(l.leave_lose_remark, '') as leaveLoseRemark,
+        b.ei_name as eiName,
+        b.phone as eiPhone
        FROM expert_info_leave l
        LEFT JOIN expert_info_base b ON l.ei_id = b.id
        WHERE CAST(l.id AS CHAR) = ?`,
@@ -1027,22 +1027,7 @@ router.get('/expertInfoLeave/:id', async (req, res) => {
     if (rows.length > 0) {
       res.json(successResponse(rows[0]))
     } else {
-      // 真实录像兜底单据
-      res.json(successResponse({
-        id: String(id),
-        eiId: '1822965343713832962',
-        startTime: '2026-10-22 10:50:12',
-        endTime: '2026-10-25 00:00:00',
-        leaveReason: '有事',
-        leaveType: 0,
-        auditState: 1,
-        leaveState: 2,
-        applyTime: '2026-10-22 10:41',
-        insertTime: '2026-10-22 10:41',
-        leaveLoseRemark: '假期时间到',
-        eiName: '杨文华',
-        eiPhone: '13848102768'
-      }))
+      res.status(404).json(errorResponse('未找到指定的专家请假申请记录'))
     }
   } catch (error: any) {
     res.status(500).json(errorResponse('获取请假详情失败: ' + error.message))

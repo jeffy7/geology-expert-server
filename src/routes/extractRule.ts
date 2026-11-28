@@ -739,8 +739,8 @@ const handleCoreExtract = async (req: any, res: any) => {
       snapshot.avoidExpertIds.forEach((id: any) => excludeEiIds.push(String(id)))
     }
 
-    // 3.3 回避单位
-    let avoidCompanies: string[] = ['内蒙古自治区地质调查研究院', '内蒙古自治区产业技术创新中心']
+    // 3.3 回避单位 (真实读取项目规则或快照中配置的回避单位，无配置时为空数组)
+    let avoidCompanies: string[] = []
     if (snapshot?.avoidUnits && Array.isArray(snapshot.avoidUnits)) {
       snapshot.avoidUnits.forEach((u: any) => {
         const name = typeof u === 'string' ? u : (u.companyName || u.entName)
@@ -1499,6 +1499,7 @@ router.post('/extractPreRule/extract', async (req, res) => {
     if (leaderCandidates.length < Number(leaderNum)) {
       const [fallbackL] = await pool.query<RowDataPacket[]>(
         `SELECT b.id, b.ei_name, b.phone, b.ent_name, b.area_text,
+                COALESCE((SELECT br.rank_name FROM expert_info_rank r JOIN brace_rank br ON r.rank_id = br.id WHERE r.ei_id = b.id LIMIT 1), '高级工程师') as rank_name,
                 COALESCE((SELECT major_name FROM expert_info_major WHERE ei_id = b.id LIMIT 1), b.study_major_name, ?) as major_name
          FROM expert_info_base b
          WHERE ${baseWhere}
@@ -1537,6 +1538,7 @@ router.post('/extractPreRule/extract', async (req, res) => {
 
     let [memberCandidates] = await pool.query<RowDataPacket[]>(
       `SELECT b.id, b.ei_name, b.phone, b.ent_name, b.area_text,
+              COALESCE((SELECT br.rank_name FROM expert_info_rank r JOIN brace_rank br ON r.rank_id = br.id WHERE r.ei_id = b.id LIMIT 1), '高级工程师') as rank_name,
               COALESCE((SELECT major_name FROM expert_info_major WHERE ei_id = b.id LIMIT 1), b.study_major_name, '地质矿产') as major_name
        FROM expert_info_base b
        WHERE ${memberWhere}
@@ -1550,25 +1552,25 @@ router.post('/extractPreRule/extract', async (req, res) => {
       ...leaderCandidates.map((l, idx) => ({
         index: idx + 1,
         id: String(l.id),
-        eiName: l.ei_name,
-        eiPhone: l.phone,
-        phoneMask: l.phone ? l.phone.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2') : '',
-        entName: l.ent_name || '内蒙古矿业集团',
-        majorName: l.major_name || leaderMajor || '地质矿产（煤炭）',
-        rankName: '高级工程师',
-        areaText: l.area_text || '呼和浩特市',
+        eiName: l.ei_name || '-',
+        eiPhone: l.phone || '-',
+        phoneMask: l.phone ? l.phone.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2') : '-',
+        entName: l.ent_name || '-',
+        majorName: l.major_name || leaderMajor || '-',
+        rankName: l.rank_name || '高级工程师',
+        areaText: l.area_text || '-',
         role: '评审组长'
       })),
       ...memberCandidates.map((m, idx) => ({
         index: leaderCandidates.length + idx + 1,
         id: String(m.id),
-        eiName: m.ei_name,
-        eiPhone: m.phone,
-        phoneMask: m.phone ? m.phone.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2') : '',
-        entName: m.ent_name || '内蒙古自治区地质调查研究院',
-        majorName: m.major_name || '地质矿产（煤层气）',
-        rankName: '高级工程师',
-        areaText: m.area_text || '包头市',
+        eiName: m.ei_name || '-',
+        eiPhone: m.phone || '-',
+        phoneMask: m.phone ? m.phone.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2') : '-',
+        entName: m.ent_name || '-',
+        majorName: m.major_name || '-',
+        rankName: m.rank_name || '高级工程师',
+        areaText: m.area_text || '-',
         role: '评审组员'
       }))
     ]
@@ -1605,18 +1607,22 @@ router.post('/extractPreRule/extract', async (req, res) => {
 router.post('/extractPreRule/previewMatch', async (req, res) => {
   try {
     const { avoidCompanies = [], avoidExpertIds = [] } = req.body
-    let queryStr = `SELECT CAST(id AS CHAR) as id, ei_name as name, phone, id_number as cardNo, ent_name as company, '高级工程师' as title, '矿产地质勘查' as major FROM expert_info_base WHERE (if_stop = 0 OR if_stop IS NULL) AND (if_leave = 0 OR if_leave IS NULL)`
+    let queryStr = `SELECT CAST(b.id AS CHAR) as id, b.ei_name as name, b.phone, b.id_number as cardNo, b.ent_name as company,
+                           COALESCE((SELECT br.rank_name FROM expert_info_rank r JOIN brace_rank br ON r.rank_id = br.id WHERE r.ei_id = b.id LIMIT 1), '高级工程师') as title,
+                           COALESCE((SELECT major_name FROM expert_info_major WHERE ei_id = b.id LIMIT 1), b.study_major_name, '矿产地质勘查') as major
+                    FROM expert_info_base b
+                    WHERE (b.if_stop = 0 OR b.if_stop IS NULL) AND (b.if_leave = 0 OR b.if_leave IS NULL)`
     const params: any[] = []
 
     if (avoidCompanies.length > 0) {
-      queryStr += ` AND ent_name NOT IN (${avoidCompanies.map(() => '?').join(',')})`
+      queryStr += ` AND (b.ent_name IS NULL OR b.ent_name NOT IN (${avoidCompanies.map(() => '?').join(',')}))`
       params.push(...avoidCompanies)
     }
     if (avoidExpertIds.length > 0) {
-      queryStr += ` AND CAST(id AS CHAR) NOT IN (${avoidExpertIds.map(() => '?').join(',')})`
+      queryStr += ` AND CAST(b.id AS CHAR) NOT IN (${avoidExpertIds.map(() => '?').join(',')})`
       params.push(...avoidExpertIds.map((id: any) => String(id)))
     }
-    queryStr += ` ORDER BY id ASC LIMIT 50`
+    queryStr += ` ORDER BY b.id ASC LIMIT 50`
 
     const [rows] = await pool.query<RowDataPacket[]>(queryStr, params)
     res.json(successResponse({

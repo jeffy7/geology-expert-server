@@ -8,6 +8,7 @@ import { successResponse, errorResponse } from '../types'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
 import { NATIVE_AREA_TREE, NATIVE_MAJOR_TREE, NATIVE_ENT_NAMES } from '../constants/nativeDictionaries'
 import { dynamicLearnMajorTree, dynamicEduList } from './dictTools'
+import { resolveRequestUser } from '../middleware/auth'
 
 // ==============================================================================
 // 【内网机房配置备忘】原地调院生产内网私有 MinIO 附件服务配置
@@ -313,7 +314,7 @@ router.get('/expert-system-project/:id', async (req, res) => {
     const scaleMap: Record<string, string> = {
       '1777534261857419266': '小型/露天',
       '31': '中型/露天',
-      '1752594044705738753': '大型及以上/露天',
+      '1752594205687320577': '大型及以上/露天',
       '1777534357860843522': '小型/井工',
       '1777534581882814465': '中型/井工',
       '1777534627139354626': '大型及以上/井工',
@@ -348,10 +349,10 @@ router.get('/expert-system-project/:id', async (req, res) => {
     res.json(successResponse({
       ...r,
       id: String(r.id),
-      censorName: censorMap[r.censor] || r.censorName || (r.censor === '29' ? '会议审查' : (r.censor === '30' ? '函审' : r.censor)) || '-',
-      scaleName: scaleMap[r.scale] || r.scaleName || r.scale || '-',
-      masterMineralsName: mineralMap[r.masterMinerals] || r.masterMineralsName || r.masterMinerals || '-',
-      reviewCategoryName: reviewCategoryMap[r.reviewCategory] || r.reviewCategoryName || r.reviewCategory || '-',
+      censorName: censorMap[r.censor] || r.censorName || (r.censor === '29' ? '会议审查' : (r.censor === '30' ? '函审' : r.censor)) || '',
+      scaleName: scaleMap[r.scale] || r.scaleName || r.scale || '',
+      masterMineralsName: mineralMap[r.masterMinerals] || r.masterMineralsName || r.masterMinerals || '',
+      reviewCategoryName: reviewCategoryMap[r.reviewCategory] || r.reviewCategoryName || r.reviewCategory || '',
       avoidExpertIds,
       rule: ruleItem ? {
         totalExpertCount: ruleItem.total_expert_count,
@@ -405,7 +406,7 @@ router.get('/projectOperator/getByPid', async (req, res) => {
 
     // 若无单独 operator 记录，根据项目本身的创建时间自动生成一条真实创建记录
     const [pRows] = await pool.query<RowDataPacket[]>(
-      `SELECT id, link_man, DATE_FORMAT(insert_time, '%Y-%m-%d %H:%i:%s') as insertTime FROM project WHERE CAST(id AS CHAR) = ?`,
+      `SELECT id, link_man as linkMan, insert_person_id as insertPersonId, insert_person_name as insertPersonName, DATE_FORMAT(insert_time, '%Y-%m-%d %H:%i:%s') as insertTime FROM project WHERE CAST(id AS CHAR) = ?`,
       [String(pid)]
     )
 
@@ -415,9 +416,9 @@ router.get('/projectOperator/getByPid', async (req, res) => {
         {
           id: String(Date.now()),
           projectId: String(p.id),
-          operatorTime: p.insertTime || '2026-10-23 15:50:13',
-          operatorId: '1745741713110126592',
-          operatorName: p.linkMan || '立项人',
+          operatorTime: p.insertTime || '',
+          operatorId: p.insertPersonId || '1',
+          operatorName: p.insertPersonName || p.linkMan || '立项人',
           incident: 0,
           content: null
         }
@@ -438,21 +439,43 @@ router.get('/projectOperator/getByPid', async (req, res) => {
 // 3. 新建或修改项目 POST /etbApi/expert-system/expert-system-project
 router.post('/expert-system-project', async (req, res) => {
   try {
-    const data = req.body
+    const data = req.body || {}
+    const projectName = String(data.projectName || '').trim()
+    if (!projectName) {
+      res.status(400).json(errorResponse('项目名称不能为空', 400))
+      return
+    }
+
+    const operator = resolveRequestUser(req)
     const now = new Date()
-    const projectNo = data.projectNo || String(Date.now())
+    const projectNo = String(data.projectNo || Date.now()).trim()
     const extObj = {
-      inputOrgName: data.inputOrgName || '',
-      compileUnitName: data.compileUnitName || '',
+      inputOrgName: data.inputOrgName || data.compileUnitName || '',
+      compileUnitName: data.compileUnitName || data.inputOrgName || '',
       docRoom: data.docRoom || '',
-      applyReasonName: data.applyReasonName || '首次申请',
+      applyReasonName: data.applyReasonName || '',
       experimentOrgName: data.experimentOrgName || '',
       joinUserList: data.joinUserList || []
     }
     const extJson = JSON.stringify(extObj)
 
     if (data.id) {
-      // 更新
+      const [existingRows] = await pool.query<RowDataPacket[]>(
+        `SELECT id, project_name as projectName, evaluation_room as evaluationRoom, extract_state as extractState, ext_info as extInfo
+         FROM project WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+        [String(data.id)]
+      )
+      if (existingRows.length === 0) {
+        res.status(404).json(errorResponse('项目不存在', 404))
+        return
+      }
+      const existing = existingRows[0]
+      if (Number(existing.extractState) === 1 || Number(existing.extractState) === 2) {
+        res.status(400).json(errorResponse('项目已进入抽取流程，不可再修改项目基础信息', 400))
+        return
+      }
+
+      // 更新项目主表并记录操作日志
       await pool.query<ResultSetHeader>(
         `UPDATE project SET 
           project_name = ?, 
@@ -468,26 +491,41 @@ router.post('/expert-system-project', async (req, res) => {
           review_category = ?,
           file_ids = ?,
           ext_info = ?,
+          last_update_person_id = ?,
+          last_update_person = ?,
           last_update_time = NOW()
-         WHERE id = ?`,
+         WHERE CAST(id AS CHAR) = ?`,
         [
-          data.projectName,
+          projectName,
           data.bidEvaluationTime || now,
           data.bidOpenTime || data.bidEvaluationTime || now,
           data.evaluationRoom || '',
           data.linkMan || '',
           data.linkPhone || '',
           data.acceptanceNo || '',
-          data.censor || '29',
+          data.censor || '',
           data.scale || '',
           data.masterMinerals || '',
           data.reviewCategory || '',
           data.fileIds || '',
           extJson,
-          data.id
+          operator.id,
+          operator.name,
+          String(data.id)
         ]
       )
-      res.json(successResponse({ id: data.id }, '操作成功!'))
+
+      const opId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
+      const updateSummary = existing.projectName !== projectName
+        ? `修改项目名称「${existing.projectName}」->「${projectName}」`
+        : `修改项目：${projectName}`
+      await pool.query(
+        `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, incident, content)
+         VALUES (?, ?, NOW(), ?, ?, 1, ?)`,
+        [opId, String(data.id), operator.id, operator.name, updateSummary]
+      )
+
+      res.json(successResponse({ id: String(data.id) }, '操作成功!'))
       return
     }
 
@@ -495,24 +533,26 @@ router.post('/expert-system-project', async (req, res) => {
     const newId = String(Date.now()) + Math.floor(100000 + Math.random() * 900000)
     await pool.query<ResultSetHeader>(
       `INSERT INTO project 
-        (id, project_no, project_source, project_name, purchase_plan, bid_open_time, bid_evaluation_time, evaluation_room, link_man, link_phone, file_ids, complete_status, extract_state, censor, acceptance_no, scale, master_minerals, review_category, ext_info, insert_time)
-       VALUES (?, ?, 0, ?, '', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, NOW())`,
+        (id, project_no, project_source, project_name, purchase_plan, bid_open_time, bid_evaluation_time, evaluation_room, link_man, link_phone, file_ids, complete_status, extract_state, censor, acceptance_no, scale, master_minerals, review_category, ext_info, insert_person_id, insert_person_name, insert_time)
+       VALUES (?, ?, 0, ?, '', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
       [
         newId,
         projectNo,
-        data.projectName,
+        projectName,
         data.bidOpenTime || data.bidEvaluationTime || now,
         data.bidEvaluationTime || now,
-        data.evaluationRoom || '储量评审中心会议室',
-        data.linkMan || '立项人',
-        data.linkPhone || '13947163191',
+        data.evaluationRoom || '',
+        data.linkMan || '',
+        data.linkPhone || '',
         data.fileIds || '',
-        data.censor || '29',
-        data.acceptanceNo || `2026-${Math.floor(10 + Math.random() * 90)}`,
-        data.scale || '大型及以上/井工',
-        data.masterMinerals || '金属',
-        data.reviewCategory || '开采方案评审',
-        extJson
+        data.censor || '',
+        data.acceptanceNo || '',
+        data.scale || '',
+        data.masterMinerals || '',
+        data.reviewCategory || '',
+        extJson,
+        operator.id,
+        operator.name
       ]
     )
 
@@ -544,9 +584,9 @@ router.post('/expert-system-project', async (req, res) => {
     // 4. 初始化项目操作人记录 project_operator
     const opId = String(Date.now() + 3) + Math.floor(1000 + Math.random() * 9000)
     await pool.query(
-      `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, incident)
-       VALUES (?, ?, NOW(), 1, '立项人', 0)`,
-      [opId, newId]
+      `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, incident, content)
+       VALUES (?, ?, NOW(), ?, ?, 0, ?)`,
+      [opId, newId, operator.id, operator.name, `创建项目：${projectName}`]
     )
 
     res.json(successResponse({ id: newId, projectNo }, '操作成功!'))
@@ -646,7 +686,8 @@ router.post('/file/upload', upload.single('file'), async (req, res) => {
       } catch (e) {}
     }
 
-    const uploadUser = req.body?.uploadUser || '立项人'
+    const operator = resolveRequestUser(req)
+    const uploadUser = req.body?.uploadUser || operator.name
 
     await pool.query(
       `INSERT INTO sys_file (id, file_name, file_url, file_size, file_suffix, upload_time, insert_person_name)
@@ -660,6 +701,7 @@ router.post('/file/upload', upload.single('file'), async (req, res) => {
       fileUrl,
       fileSize,
       fileSuffix,
+      insertPersonName: uploadUser,
       uploadTime: new Date().toISOString()
     }, '文件上传成功'))
   } catch (error: any) {

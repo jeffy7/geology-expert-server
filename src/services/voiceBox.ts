@@ -65,6 +65,7 @@ class VoiceBoxService {
   private recentEvents: Array<{ time: string; dir: 'IN' | 'OUT'; raw: string }> = []
   private callResolutionResolver: ((res: { status: 'agreed' | 'rejected' | 'no_response', keypress?: string, reason?: string }) => void) | null = null
   private callTimeoutTimer: NodeJS.Timeout | null = null
+  private isStopping = false
 
   private pushEvent(dir: 'IN' | 'OUT', raw: string) {
     if (raw === 'HeartBeatData') return
@@ -89,8 +90,25 @@ class VoiceBoxService {
   }
 
   public start() {
+    this.isStopping = false
     if (this.socket) return
     this.connect()
+  }
+
+  public stop() {
+    this.isStopping = true
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    if (this.callTimeoutTimer) {
+      clearTimeout(this.callTimeoutTimer)
+      this.callTimeoutTimer = null
+    }
+    if (this.socket) {
+      this.socket.destroy()
+    }
+    this.cleanup()
   }
 
   private connect() {
@@ -149,7 +167,7 @@ class VoiceBoxService {
   }
 
   private scheduleReconnect() {
-    if (this.reconnectTimer) return
+    if (this.isStopping || this.reconnectTimer) return
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       this.connect()

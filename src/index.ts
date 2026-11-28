@@ -3,7 +3,7 @@ import cors from 'cors'
 import dotenv from 'dotenv'
 import path from 'path'
 import fs from 'fs'
-import { testDbConnection } from './config/db'
+import { testDbConnection, pool } from './config/db'
 import authRoutes from './routes/auth'
 import projectRoutes from './routes/project'
 import expertRoutes from './routes/expert'
@@ -87,7 +87,7 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   res.status(500).json(errorResponse(err.message || '内部服务处理异常', 500))
 })
 
-app.listen(PORT, '0.0.0.0', async () => {
+const server = app.listen(PORT, '0.0.0.0', async () => {
   await testDbConnection()
   await initRbacDatabase()
   await initVoiceRecordingSchema()
@@ -102,3 +102,18 @@ app.listen(PORT, '0.0.0.0', async () => {
   console.log(` 🩺 服务自检: http://127.0.0.1:${PORT}/etbApi/health`)
   console.log(`=======================================================`)
 })
+
+const shutdown = async (signal: string) => {
+  console.log(`\n[Server] 收到 ${signal} 信号，正在优雅关闭服务...`)
+  voiceBoxService.stop()
+  server.close(async () => {
+    try {
+      await pool.end()
+    } catch {}
+    process.exit(0)
+  })
+  setTimeout(() => process.exit(0), 1500).unref()
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'))
+process.on('SIGTERM', () => shutdown('SIGTERM'))

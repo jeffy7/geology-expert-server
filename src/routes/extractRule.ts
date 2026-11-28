@@ -1724,25 +1724,28 @@ router.get('/extractActive/getFinallyConfirmEis', async (req, res) => {
     const { pId } = req.query
     const [rows] = await pool.query<RowDataPacket[]>(
       `SELECT 
-        CAST(id AS CHAR) as id,
-        CAST(project_id AS CHAR) as projectId,
-        CAST(rule_id AS CHAR) as ruleId,
-        condition_key as conditionKey,
-        CAST(ei_id AS CHAR) as eiId,
-        ei_name as eiName,
-        ei_phone as eiPhone,
-        ei_card_no as eiCardNo,
-        ei_ent_name as eiEntName,
-        ei_rank as eiRank,
-        ei_majors as eiMajors,
-        DATE_FORMAT(extract_time, '%Y-%m-%d %H:%i:%s') as extractTime,
-        IF(condition_key LIKE '%leader%' OR condition_key LIKE '%Leader%', 1, 2) as leader,
-        notice_state as noticeState,
-        participate_state as participateState,
-        DATE_FORMAT(confirm_date, '%Y-%m-%d %H:%i:%s') as confirmDate
-       FROM extract_rule_result 
-       WHERE (project_id = ? OR rule_id = ?) AND (avoidance_flag IS NULL OR avoidance_flag = 0)
-       ORDER BY leader ASC, id ASC`,
+        CAST(r.id AS CHAR) as id,
+        CAST(r.project_id AS CHAR) as projectId,
+        CAST(r.rule_id AS CHAR) as ruleId,
+        r.condition_key as conditionKey,
+        CAST(r.ei_id AS CHAR) as eiId,
+        r.ei_name as eiName,
+        COALESCE(b.phone, r.ei_phone) as eiPhone,
+        r.ei_card_no as eiCardNo,
+        r.ei_ent_name as eiEntName,
+        r.ei_rank as eiRank,
+        r.ei_majors as eiMajors,
+        DATE_FORMAT(r.extract_time, '%Y-%m-%d %H:%i:%s') as extractTime,
+        IF(r.condition_key LIKE '%leader%' OR r.condition_key LIKE '%Leader%', 1, 2) as leader,
+        r.notice_state as noticeState,
+        r.participate_state as participateState,
+        DATE_FORMAT(r.confirm_date, '%Y-%m-%d %H:%i:%s') as confirmDate
+       FROM extract_rule_result r
+       LEFT JOIN expert_info_base b ON r.ei_id = b.id
+       WHERE (r.project_id = ? OR r.rule_id = ?)
+         AND (r.avoidance_flag IS NULL OR r.avoidance_flag = 0)
+         AND r.participate_state = 1
+       ORDER BY leader ASC, r.id ASC`,
       [pId, pId]
     )
 
@@ -1836,7 +1839,7 @@ router.get('/extractActive/getRuleResultByPIdAndRuleId', async (req, res) => {
       r.condition_key as conditionKey,
       CAST(r.ei_id AS CHAR) as eiId,
       r.ei_name as eiName,
-      r.ei_phone as eiPhone,
+      COALESCE(b.phone, r.ei_phone) as eiPhone,
       r.ei_card_no as eiCardNo,
       r.ei_ent_name as eiEntName,
       r.ei_rank as eiRank,
@@ -1865,6 +1868,7 @@ router.get('/extractActive/getRuleResultByPIdAndRuleId', async (req, res) => {
       const [notRows] = await pool.query<RowDataPacket[]>(
         `SELECT ${selectFields}
          FROM extract_rule_result r
+         LEFT JOIN expert_info_base b ON r.ei_id = b.id
          WHERE CAST(r.project_id AS CHAR) = ? 
            AND (CAST(r.rule_id AS CHAR) != ? OR r.rule_id IS NULL)
          ORDER BY leader ASC, r.id ASC`,
@@ -1879,6 +1883,7 @@ router.get('/extractActive/getRuleResultByPIdAndRuleId', async (req, res) => {
       const [curRows] = await pool.query<RowDataPacket[]>(
         `SELECT ${selectFields}
          FROM extract_rule_result r
+         LEFT JOIN expert_info_base b ON r.ei_id = b.id
          WHERE CAST(r.project_id AS CHAR) = ? 
            AND CAST(r.rule_id AS CHAR) = ?
          ORDER BY leader ASC, r.id ASC`,

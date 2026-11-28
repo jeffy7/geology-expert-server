@@ -2331,15 +2331,27 @@ router.post('/extractRuleAudit/audit', async (req, res) => {
     const memo = auditRemark || auditComment || comment || (isPass ? '同意抽取申请' : '驳回抽取申请')
 
     // 查出关联的 realRuleId 与 projectId
-    const [snapRows] = await pool.query<RowDataPacket[]>(
-      `SELECT CAST(id AS CHAR) as applyId, CAST(rule_id AS CHAR) as ruleId, CAST(project_id AS CHAR) as projectId
-       FROM extract_rule_apply_snapshot
-       WHERE CAST(id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ? OR CAST(project_id AS CHAR) = ?
-       ORDER BY id DESC LIMIT 1`,
-      [targetId, targetId, targetId]
+    let actualRuleId = targetId
+    let actualProjectId = ''
+
+    const [ruleRows] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as ruleId, CAST(project_id AS CHAR) as projectId FROM extract_rule WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+      [targetId]
     )
-    const actualRuleId = snapRows[0]?.ruleId || targetId
-    const actualProjectId = snapRows[0]?.projectId || ''
+    if (ruleRows.length > 0) {
+      actualRuleId = ruleRows[0].ruleId
+      actualProjectId = ruleRows[0].projectId
+    } else {
+      const [snapRows] = await pool.query<RowDataPacket[]>(
+        `SELECT CAST(id AS CHAR) as applyId, CAST(rule_id AS CHAR) as ruleId, CAST(project_id AS CHAR) as projectId
+         FROM extract_rule_apply_snapshot
+         WHERE CAST(id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ? OR CAST(project_id AS CHAR) = ?
+         ORDER BY id DESC LIMIT 1`,
+        [targetId, targetId, targetId]
+      )
+      actualRuleId = snapRows[0]?.ruleId || targetId
+      actualProjectId = snapRows[0]?.projectId || ''
+    }
 
     // 1. 更新 extract_rule 表 (1: 审批通过, 2: 审批未通过)
     await pool.query(
@@ -2364,19 +2376,23 @@ router.post('/extractRuleAudit/audit', async (req, res) => {
     // 3. 记录审批流水 audit_record (audit_result: 1通过, 0不通过)
     const auditRecordId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
     await pool.query(
-      `INSERT INTO audit_record (id, business_id, business_key, task_name, audit_result, audit_comment, audit_user_id, audit_user_name, audit_time)
-       VALUES (?, ?, 'zjk_rule_audit_apply', '审查科抽取规则审批', ?, ?, ?, ?, NOW())`,
+      `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_comment, audit_user_id, audit_user_name, audit_time)
+       VALUES (?, ?, '审查科抽取规则审批', ?, ?, ?, ?, NOW())`,
       [auditRecordId, actualRuleId, isPass ? 1 : 0, memo, operator.id, operator.name]
     )
 
     // 同步向 project_operator 写入一条审核操作记录
     if (actualProjectId) {
       const opId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
-      await pool.query(
-        `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, incident, content)
-         VALUES (?, ?, NOW(), ?, ?, 1, ?)`,
-        [opId, actualProjectId, operator.id, operator.name, `审查科${isPass ? '审核通过' : '驳回'}抽取规则：${memo}`]
-      ).catch(() => {})
+      try {
+        await pool.query(
+          `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, incident, content)
+           VALUES (?, ?, NOW(), ?, ?, 1, ?)`,
+          [opId, actualProjectId, operator.id, operator.name, `审查科${isPass ? '审核通过' : '驳回'}抽取规则：${memo}`]
+        )
+      } catch (opErr) {
+        console.error('写入审核操作日志到 project_operator 失败:', opErr)
+      }
     }
 
     res.json(successResponse(null, isPass ? '抽取申请审批已通过！' : '抽取申请已被驳回！'))

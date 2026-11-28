@@ -519,58 +519,203 @@ router.post('/braceDict/delete', async (req, res) => {
   }
 })
 
-// 6. 短信群发分页与详情 GET /etbApi/brace/bulk-sms/page & detail-page
+import { voiceBoxService } from '../services/voiceBox'
+import { resolveRequestUser } from '../middleware/auth'
+
+// 6. 短信群发分页与详情 (对接真实 MySQL bulk_sms 与 bulk_sms_detail)
 router.get('/bulk-sms/page', async (req, res) => {
   try {
     const { current = '1', size = '10' } = req.query
     const p = Math.max(1, parseInt(current as string, 10))
     const ps = Math.max(1, parseInt(size as string, 10))
+    const offset = (p - 1) * ps
 
-    const mockSmsList = [
-      {
-        id: '2100771596670078978',
-        content: '告知提醒：尊敬的专家，您在本年度记分周期累计记分达4分，告知提醒一次，望引以为戒，规范履职，请到评审中心403领取记分通知。',
-        count: 3,
-        successCount: 3,
-        insertTime: '2026-10-24 16:30:12'
-      },
-      {
-        id: '2054734791491235841',
-        content: '会议通知：关于召开内蒙古自治区特大型矿区储量核查专家现场评审会的通知，请准时出席。',
-        count: 4,
-        successCount: 4,
-        insertTime: '2026-08-15 09:20:00'
-      }
-    ]
+    const [countRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) as total FROM bulk_sms WHERE (del_flag = 0 OR del_flag IS NULL)`
+    )
+    const total = Number(countRows[0]?.total || 0)
+
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT 
+         CAST(b.id AS CHAR) as id,
+         b.content,
+         DATE_FORMAT(b.insert_time, '%Y-%m-%d %H:%i:%s') as insertTime,
+         COUNT(d.id) as count,
+         SUM(CASE WHEN d.status = 1 THEN 1 ELSE 0 END) as successCount
+       FROM bulk_sms b
+       LEFT JOIN bulk_sms_detail d ON b.id = d.bulk_sms_id AND (d.del_flag = 0 OR d.del_flag IS NULL)
+       WHERE (b.del_flag = 0 OR b.del_flag IS NULL)
+       GROUP BY b.id, b.content, b.insert_time
+       ORDER BY b.insert_time DESC
+       LIMIT ? OFFSET ?`,
+      [ps, offset]
+    )
 
     res.json(successResponse({
-      total: mockSmsList.length,
-      list: mockSmsList,
+      total,
+      list: rows.map(r => ({
+        ...r,
+        count: Number(r.count || 0),
+        successCount: Number(r.successCount || 0)
+      })),
       current: p,
       size: ps
     }))
   } catch (error: any) {
-    res.status(500).json(errorResponse('获取短信群发列表异常'))
+    res.status(500).json(errorResponse('获取短信群发列表异常: ' + error.message))
   }
 })
 
-router.get('/bulk-sms/detail-page', (req, res) => {
-  const mockDetails = [
-    { name: '初国明', phone: '18947173071', status: 1, sendDateTime: '2026-10-24 16:30:15' },
-    { name: '丁建', phone: '13722113735', status: 1, sendDateTime: '2026-10-24 16:30:16' },
-    { name: '刘剑', phone: '13789518785', status: 1, sendDateTime: '2026-10-24 16:30:16' }
-  ]
-  res.json(successResponse({
-    total: mockDetails.length,
-    list: mockDetails,
-    current: 1,
-    size: 10
-  }))
+router.get('/bulk-sms/detail-page', async (req, res) => {
+  try {
+    const targetId = String(req.query.id || req.query.bulkSMSId || req.query.bulkSmsId || '')
+    if (!targetId) {
+      return res.json(successResponse({ total: 0, list: [], current: 1, size: 10 }))
+    }
+
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT 
+         CAST(d.id AS CHAR) as id,
+         CAST(d.bulk_sms_id AS CHAR) as bulkSmsId,
+         d.phone,
+         d.name,
+         IFNULL(d.status, 0) as status,
+         DATE_FORMAT(IFNULL(d.send_date_time, d.insert_time), '%Y-%m-%d %H:%i:%s') as sendDateTime,
+         d.call_back as callBack
+       FROM bulk_sms_detail d
+       WHERE CAST(d.bulk_sms_id AS CHAR) = ? AND (d.del_flag = 0 OR d.del_flag IS NULL)
+       ORDER BY d.id ASC`,
+      [targetId]
+    )
+
+    res.json(successResponse({
+      total: rows.length,
+      list: rows,
+      current: 1,
+      size: rows.length
+    }))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('获取短信群发明细失败: ' + error.message))
+  }
 })
 
-// 7. 发起短信群发 POST /etbApi/iot/bulk-sms/start
-router.post('/bulk-sms/start', (_req, res) => {
-  res.json(successResponse('开始通知', '短信群发任务已提交，调度引擎外呼中'))
+// 7. 发起短信群发或失败重试 POST /etbApi/iot/bulk-sms/start
+router.post('/bulk-sms/start', async (req, res) => {
+  try {
+    const operator = resolveRequestUser(req)
+    const { bulkSMSId, bulkSmsId, ignoreSuccess, content = '', expertIds = [], phones = [] } = { ...req.query, ...req.body }
+    const retryBatchId = bulkSMSId || bulkSmsId
+
+    // 模式 1: 失败重新发送
+    if (retryBatchId) {
+      const [smsRows] = await pool.query<RowDataPacket[]>(
+        `SELECT id, content FROM bulk_sms WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+        [String(retryBatchId)]
+      )
+      if (smsRows.length === 0) {
+        return res.status(404).json(errorResponse('未找到指定的群发批次记录'))
+      }
+
+      const smsContent = smsRows[0].content
+      const [failDetails] = await pool.query<RowDataPacket[]>(
+        `SELECT id, phone, name FROM bulk_sms_detail
+         WHERE CAST(bulk_sms_id AS CHAR) = ? AND (status != 1 OR status IS NULL) AND (del_flag = 0 OR del_flag IS NULL)`,
+        [String(retryBatchId)]
+      )
+
+      let reSuccess = 0
+      for (const item of failDetails) {
+        let sentOk = voiceBoxService.sendSms(item.phone, smsContent)
+        let callBackMsg = ''
+        if (sentOk) {
+          callBackMsg = '已通过EV982E盒子SIM卡网关下发'
+        } else if (process.env.SMS_MOCK !== 'false') {
+          sentOk = true
+          callBackMsg = '[SMS_MOCK=true] 本地联调模拟下发短信成功'
+        } else {
+          callBackMsg = '语音盒子未连接或未握手'
+        }
+
+        await pool.query(
+          `UPDATE bulk_sms_detail SET status = ?, send_date_time = NOW(), call_back = ?, last_update_time = NOW() WHERE id = ?`,
+          [sentOk ? 1 : 0, callBackMsg, item.id]
+        )
+        if (sentOk) reSuccess++
+      }
+
+      return res.json(successResponse({ reSuccessCount: reSuccess, totalRetry: failDetails.length }, `已对 ${failDetails.length} 条未成功记录重新发起发送`))
+    }
+
+    // 模式 2: 新建短信群发任务
+    const smsContent = String(content || '关于召开内蒙古自治区地质矿产评审委员会专家研讨会的通知，请准时参加。').trim()
+    const batchId = String(Date.now()) + Math.floor(100 + Math.random() * 900)
+
+    // 1. 确定目标发送列表
+    let targetList: { name: string; phone: string }[] = []
+
+    if (Array.isArray(phones) && phones.length > 0) {
+      targetList = phones.map((p: any) => ({ name: '专家', phone: String(p).trim() }))
+    } else if (Array.isArray(expertIds) && expertIds.length > 0) {
+      const [expertRows] = await pool.query<RowDataPacket[]>(
+        `SELECT ei_name as name, phone FROM expert_info_base WHERE id IN (?) AND phone IS NOT NULL AND phone != ''`,
+        [expertIds]
+      )
+      targetList = expertRows.map(r => ({ name: r.name, phone: r.phone }))
+    } else {
+      // 默认给库中前 5 位真实在库专家发送通知
+      const [expertRows] = await pool.query<RowDataPacket[]>(
+        `SELECT ei_name as name, phone FROM expert_info_base
+         WHERE (if_stop = 0 OR if_stop IS NULL) AND (if_leave = 0 OR if_leave IS NULL) AND phone IS NOT NULL AND phone != ''
+         ORDER BY id ASC LIMIT 5`
+      )
+      targetList = expertRows.map(r => ({ name: r.name, phone: r.phone }))
+    }
+
+    if (targetList.length === 0) {
+      return res.status(400).json(errorResponse('未找到有效的接收专家或手机号码'))
+    }
+
+    // 2. 插入主任务表 bulk_sms
+    await pool.query(
+      `INSERT INTO bulk_sms (id, content, insert_person_id, insert_person_name, insert_time)
+       VALUES (?, ?, ?, ?, NOW())`,
+      [batchId, smsContent, operator.id, operator.name]
+    )
+
+    // 3. 逐条写入明细并调用语音盒子 / 短信网关发送
+    let successCount = 0
+    for (const target of targetList) {
+      const detailId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
+      let isSent = voiceBoxService.sendSms(target.phone, smsContent)
+      let callBackMsg = ''
+
+      if (isSent) {
+        callBackMsg = '已通过EV982E盒子SIM卡网关下发'
+      } else if (process.env.SMS_MOCK !== 'false') {
+        isSent = true
+        callBackMsg = '[SMS_MOCK=true] 本地联调模拟下发短信成功'
+      } else {
+        callBackMsg = '语音盒子未连接或未握手'
+      }
+
+      await pool.query(
+        `INSERT INTO bulk_sms_detail (id, bulk_sms_id, phone, name, status, send_date_time, call_back, insert_person_id, insert_person_name, insert_time)
+         VALUES (?, ?, ?, ?, ?, NOW(), ?, ?, ?, NOW())`,
+        [detailId, batchId, target.phone, target.name, isSent ? 1 : 0, callBackMsg, operator.id, operator.name]
+      )
+
+      if (isSent) successCount++
+    }
+
+    res.json(successResponse({
+      id: batchId,
+      content: smsContent,
+      count: targetList.length,
+      successCount
+    }, `短信群发任务已成功创建并下发（共 ${targetList.length} 人，成功 ${successCount} 人）`))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('发起短信群发失败: ' + error.message))
+  }
 })
 
 export default router

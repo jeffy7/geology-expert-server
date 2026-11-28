@@ -7,7 +7,7 @@ import { pool } from '../config/db'
 import { successResponse, errorResponse } from '../types'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
 import { NATIVE_AREA_TREE, NATIVE_MAJOR_TREE, NATIVE_ENT_NAMES } from '../constants/nativeDictionaries'
-import { resolveRequestUser } from '../middleware/auth'
+import { resolveRequestUser, requireRoles } from '../middleware/auth'
 
 // ==============================================================================
 // 【内网机房配置备忘】原地调院生产内网私有 MinIO 附件服务配置
@@ -1340,7 +1340,7 @@ router.post('/assessRecord/evaluate', async (req, res) => {
 })
 
 // 11. 切换专家状态 (启用/禁用、拉黑) POST /etbApi/expert-system/expertInfoBase/toggleStatus
-router.post('/expertInfoBase/toggleStatus', async (req, res) => {
+router.post('/expertInfoBase/toggleStatus', requireRoles('zjgly', 'IdentityRole_36'), async (req, res) => {
   try {
     const { id, type, value } = req.body
     if (!id || !type) {
@@ -1456,7 +1456,7 @@ async function syncAvoidanceByLeave(leaveId: string | number) {
 }
 
 // 12. 专家请假审批 POST /etbApi/expert-system/expertInfoLeave/audit
-router.post('/expertInfoLeave/audit', async (req, res) => {
+router.post('/expertInfoLeave/audit', requireRoles('zjgly', 'IdentityRole_36'), async (req, res) => {
   try {
     const { id, auditState } = req.body
     await pool.query(
@@ -2516,7 +2516,7 @@ router.put('/assessRecord', async (req, res) => {
 })
 
 // 原生支持 PUT /expertInfoLeave/audit
-router.put('/expertInfoLeave/audit', async (req, res) => {
+router.put('/expertInfoLeave/audit', requireRoles('zjgly', 'IdentityRole_36'), async (req, res) => {
   try {
     const { id, auditState } = req.body
     await pool.query(

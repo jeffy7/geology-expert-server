@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { pool } from '../config/db'
 import { successResponse, errorResponse } from '../types'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
+import { requireRoles } from '../middleware/auth'
 
 const router = Router()
 
@@ -126,7 +127,7 @@ router.get('/detail/:id', async (req, res) => {
 })
 
 // 3. 新建或修改项目申报 POST /etbApi/project/save
-router.post('/save', async (req, res) => {
+router.post('/save', requireRoles('lxr', 'IdentityRole_33'), async (req, res) => {
   try {
     const data = req.body
     if (data.id) {
@@ -182,7 +183,7 @@ router.post('/save', async (req, res) => {
 })
 
 // 4. 保存回避专家穿梭框设置 POST /etbApi/project/saveAvoidExperts (支持每位专家独立填写回避原因)
-router.post('/saveAvoidExperts', async (req, res) => {
+router.post('/saveAvoidExperts', requireRoles('lxr', 'IdentityRole_33'), async (req, res) => {
   try {
     const targetProjectId = req.body.projectId || req.body.ruleId || req.body.id
     const { avoidExpertIds = [], avoidItems = [] } = req.body
@@ -287,7 +288,7 @@ router.post('/saveAvoidExperts', async (req, res) => {
 })
 
 // 5. 保存预查条件与抽取规则 POST /etbApi/project/saveExtractRule
-router.post('/saveExtractRule', async (req, res) => {
+router.post('/saveExtractRule', requireRoles('lxr', 'IdentityRole_33'), async (req, res) => {
   try {
     const { projectId, totalExpertCount, backupRatio, leaderLevel, leaderMajor, memberRules } = req.body
     if (!projectId) {

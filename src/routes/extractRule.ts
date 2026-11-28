@@ -5,7 +5,7 @@ import { sendTtsVoice } from '../services/vms'
 import { voiceBoxService } from '../services/voiceBox'
 import { noticeQueueService } from '../services/noticeQueue'
 import { NATIVE_MAJOR_TREE, NATIVE_AREA_TREE } from '../constants/nativeDictionaries'
-import { resolveRequestUser } from '../middleware/auth'
+import { resolveRequestUser, requireRoles } from '../middleware/auth'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
 
 const router = Router()
@@ -325,7 +325,7 @@ router.get('/extractRule/getPreRuleInfoByPid', async (req, res) => {
 // ==========================================
 // 4. 抽取申请暂存草稿 POST /extractRule/save
 // ==========================================
-router.post('/extractRule/save', async (req, res) => {
+router.post('/extractRule/save', requireRoles('lxr', 'IdentityRole_33'), async (req, res) => {
   try {
     const {
       projectId,
@@ -483,7 +483,7 @@ router.put('/extractRule', async (req, res) => {
 // ==========================================
 // 6. 抽取申请提交送审 POST /extractRule/submitAudit
 // ==========================================
-router.post('/extractRule/submitAudit', async (req, res) => {
+router.post('/extractRule/submitAudit', requireRoles('lxr', 'IdentityRole_33'), async (req, res) => {
   try {
     const {
       projectId,
@@ -1044,9 +1044,9 @@ const handleCoreExtract = async (req: any, res: any) => {
   }
 }
 
-router.post('/extractActive/extract', handleCoreExtract)
-router.post('/extractActive/startExtract', handleCoreExtract)
-router.post('/extractRule/extract', handleCoreExtract)
+router.post('/extractActive/extract', requireRoles('pszx', 'IdentityRole_35'), handleCoreExtract)
+router.post('/extractActive/startExtract', requireRoles('pszx', 'IdentityRole_35'), handleCoreExtract)
+router.post('/extractRule/extract', requireRoles('pszx', 'IdentityRole_35'), handleCoreExtract)
 
 // 专家外呼通知快捷触发 POST /extractActive/sendNotice (补抽页面与抽取页面统一接入硬件语音盒子顺呼队列)
 router.post('/extractActive/sendNotice', async (req, res) => {
@@ -1096,7 +1096,7 @@ router.post('/extractActive/sendNotice', async (req, res) => {
 // ==========================================
 // 9. 回避/请假补抽替换 POST /extractActive/replaceExtract
 // ==========================================
-router.post('/extractActive/replaceExtract', async (req, res) => {
+router.post('/extractActive/replaceExtract', requireRoles('pszx', 'IdentityRole_35'), async (req, res) => {
   try {
     const { extractRuleResultId, resultId, reason = '专家请假或申请回避' } = req.body
     const targetId = extractRuleResultId || resultId
@@ -1185,7 +1185,7 @@ router.post('/extractActive/replaceExtract', async (req, res) => {
 // ==========================================
 // 10. 回避专家申请 (对齐原生 AvoidanceV2DTO) POST /extractActive/avoidance
 // ==========================================
-router.post('/extractActive/avoidance', async (req, res) => {
+router.post('/extractActive/avoidance', requireRoles('pszx', 'IdentityRole_35'), async (req, res) => {
   try {
     const { projectId, querys = [] } = req.body
     if (!projectId || !Array.isArray(querys) || querys.length === 0) {
@@ -2315,7 +2315,7 @@ router.get('/extractRuleAudit/getInfo', async (req, res) => {
   }
 })
 
-router.post('/extractRuleAudit/audit', async (req, res) => {
+router.post('/extractRuleAudit/audit', requireRoles('sck', 'IdentityRole_34'), async (req, res) => {
   try {
     const { applyId, ruleId, auditState, auditCode, auditRemark, auditComment, comment } = req.body
     const targetId = String(ruleId || applyId || '')

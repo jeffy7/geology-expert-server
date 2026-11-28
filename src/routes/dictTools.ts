@@ -225,331 +225,298 @@ router.post('/braceRank/delete', async (req, res) => {
   }
 })
 
-// 3. 专家所学专业字典树 GET /etbApi/brace/braceDict/learn_major/tree
-export let dynamicLearnMajorTree = [
-  { id: '19', name: '金属矿产地质与勘查技术', grade: 0, majorStatus: 1, children: [] },
-  { id: '20', name: '资源勘查工程', grade: 0, majorStatus: 1, children: [] },
-  { id: '21', name: '矿山工程', grade: 0, majorStatus: 1, children: [] },
-  { id: '22', name: '矿业工程', grade: 0, majorStatus: 1, children: [] },
-  { id: '23', name: '地质工程', grade: 0, majorStatus: 1, children: [] },
-  { id: '24', name: '矿产资源工程', grade: 0, majorStatus: 1, children: [] },
-  { id: '25', name: '矿业经济与管理', grade: 0, majorStatus: 1, children: [] },
-  { id: '26', name: '地质学', grade: 0, majorStatus: 1, children: [] },
-  { id: '27', name: '矿物加工工程', grade: 0, majorStatus: 1, children: [] }
-]
+// 3. 专家所学专业字典树 GET /etbApi/brace/braceDict/learn_major/tree (对接真实 MySQL brace_dict)
+router.get('/braceDict/learn_major/tree', async (req, res) => {
+  try {
+    const { name } = req.query
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as id, name, grade, IFNULL(status, 1) as majorStatus, CAST(parent_id AS CHAR) as parentId
+       FROM brace_dict
+       WHERE type = 'learn_major' AND (del_flag = 0 OR del_flag IS NULL)
+       ORDER BY sort_no ASC, id ASC`
+    )
 
-router.get('/braceDict/learn_major/tree', (req, res) => {
-  const { name } = req.query
-  if (name) {
-    const kw = String(name).trim()
-    const filtered = dynamicLearnMajorTree.filter(item => item.name.includes(kw))
-    return res.json(successResponse(filtered))
+    // 构建两级树
+    const topList: any[] = []
+    const subMap: Record<string, any[]> = {}
+
+    for (const r of rows) {
+      const item = { ...r, children: [] }
+      if (!r.parentId || r.parentId === '0') {
+        topList.push(item)
+      } else {
+        if (!subMap[r.parentId]) subMap[r.parentId] = []
+        subMap[r.parentId].push(item)
+      }
+    }
+
+    for (const top of topList) {
+      if (subMap[top.id]) {
+        top.children = subMap[top.id]
+      }
+    }
+
+    // 若有搜索关键字过滤
+    if (name) {
+      const kw = String(name).trim()
+      const filtered = topList.filter(item => {
+        const matchTop = item.name.includes(kw)
+        const matchChild = item.children && item.children.some((c: any) => c.name.includes(kw))
+        return matchTop || matchChild
+      })
+      return res.json(successResponse(filtered))
+    }
+
+    res.json(successResponse(topList))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('获取所学专业树失败: ' + error.message))
   }
-  res.json(successResponse(dynamicLearnMajorTree))
 })
 
 // 3.1 保存所学专业 POST /etbApi/brace/braceDict/learn_major/save
-router.post('/braceDict/learn_major/save', (req, res) => {
-  const { id, name, parentId } = req.body
-  if (!name) return res.status(400).json(errorResponse('专业名称不能为空'))
+router.post('/braceDict/learn_major/save', async (req, res) => {
+  try {
+    const { id, name, parentId } = req.body
+    if (!name) return res.status(400).json(errorResponse('专业名称不能为空'))
 
-  if (id) {
-    const updateNode = (nodes: any[]): boolean => {
-      for (const n of nodes) {
-        if (n.id === String(id)) {
-          n.name = name
-          return true
-        }
-        if (n.children && updateNode(n.children)) return true
-      }
-      return false
+    if (id) {
+      await pool.query(
+        `UPDATE brace_dict SET name = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ? AND type = 'learn_major'`,
+        [name.trim(), String(id)]
+      )
+      return res.json(successResponse({ success: true }, '修改专业成功'))
     }
-    updateNode(dynamicLearnMajorTree)
-    return res.json(successResponse({ success: true }, '修改专业成功'))
-  }
 
-  const newNode = {
-    id: String(Date.now()),
-    name,
-    grade: parentId ? 1 : 0,
-    majorStatus: 0,
-    children: []
-  }
+    const newId = String(Date.now())
+    const pId = parentId ? String(parentId) : '0'
+    const grade = pId !== '0' ? 1 : 0
+    await pool.query(
+      `INSERT INTO brace_dict (id, type, name, grade, status, parent_id, sort_no, insert_time)
+       VALUES (?, 'learn_major', ?, ?, 1, ?, 1, NOW())`,
+      [newId, name.trim(), grade, pId]
+    )
 
-  if (parentId) {
-    const addSubNode = (nodes: any[]): boolean => {
-      for (const n of nodes) {
-        if (n.id === String(parentId)) {
-          if (!n.children) n.children = []
-          n.children.push(newNode)
-          return true
-        }
-        if (n.children && addSubNode(n.children)) return true
-      }
-      return false
-    }
-    addSubNode(dynamicLearnMajorTree)
-  } else {
-    dynamicLearnMajorTree.push(newNode)
+    res.json(successResponse({ success: true, id: newId }, '添加专业成功'))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('保存所学专业失败: ' + error.message))
   }
-
-  res.json(successResponse({ success: true, id: newNode.id }, '添加专业成功'))
 })
 
 // 3.2 切换所学专业启用/禁用 POST /etbApi/brace/braceDict/learn_major/toggleStatus
-router.post('/braceDict/learn_major/toggleStatus', (req, res) => {
-  const { id, status } = req.body
-  if (!id) return res.status(400).json(errorResponse('缺少专业ID'))
+router.post('/braceDict/learn_major/toggleStatus', async (req, res) => {
+  try {
+    const { id, status } = req.body
+    if (!id) return res.status(400).json(errorResponse('缺少专业ID'))
+    const newStatus = (status === true || status === 1 || status === '1') ? 1 : 0
 
-  const toggleNode = (nodes: any[]): boolean => {
-    for (const n of nodes) {
-      if (n.id === String(id)) {
-        n.majorStatus = (status === true || status === 1 || status === '1') ? 1 : 0
-        return true
-      }
-      if (n.children && toggleNode(n.children)) return true
-    }
-    return false
+    await pool.query(
+      `UPDATE brace_dict SET status = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ? AND type = 'learn_major'`,
+      [newStatus, String(id)]
+    )
+    res.json(successResponse({ success: true }, '状态更新成功'))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('状态切换失败: ' + error.message))
   }
-  toggleNode(dynamicLearnMajorTree)
-  res.json(successResponse({ success: true }, '状态更新成功'))
 })
 
-// 3.2 删除所学专业 POST /etbApi/brace/braceDict/learn_major/delete
-router.post('/braceDict/learn_major/delete', (req, res) => {
-  const { id } = req.body
-  if (!id) return res.status(400).json(errorResponse('缺少专长ID'))
+// 3.3 删除所学专业 POST /etbApi/brace/braceDict/learn_major/delete
+router.post('/braceDict/learn_major/delete', async (req, res) => {
+  try {
+    const { id } = req.body
+    if (!id) return res.status(400).json(errorResponse('缺少专业ID'))
 
-  dynamicLearnMajorTree = dynamicLearnMajorTree.filter(n => {
-    if (n.id === String(id)) return false
-    if (n.children) {
-      n.children = n.children.filter((c: any) => c.id !== String(id))
-    }
-    return true
-  })
-
-  res.json(successResponse({ success: true }, '删除专长成功'))
+    await pool.query(
+      `UPDATE brace_dict SET del_flag = 1, last_update_time = NOW()
+       WHERE type = 'learn_major' AND (CAST(id AS CHAR) = ? OR CAST(parent_id AS CHAR) = ?)`,
+      [String(id), String(id)]
+    )
+    res.json(successResponse({ success: true }, '删除专长成功'))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('删除专长失败: ' + error.message))
+  }
 })
 
-// 4. 专家学历字典列表 GET /etbApi/brace/braceDict/edu/list
-export let dynamicEduList = [
-  { id: '14', name: '本科', status: 1, sort: 1 },
-  { id: '15', name: '硕士研究生', status: 1, sort: 2 },
-  { id: '16', name: '博士研究生', status: 1, sort: 3 },
-  { id: '17', name: '大专', status: 1, sort: 4 },
-  { id: '18', name: '中专及其他', status: 1, sort: 5 }
-]
-
-router.get('/braceDict/edu/list', (_req, res) => {
-  res.json(successResponse(dynamicEduList))
+// 4. 专家学历字典列表 GET /etbApi/brace/braceDict/edu/list (对接真实 MySQL brace_dict)
+router.get('/braceDict/edu/list', async (_req, res) => {
+  try {
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as id, name, IFNULL(status, 1) as status, sort_no as sort
+       FROM brace_dict
+       WHERE type = 'edu' AND (del_flag = 0 OR del_flag IS NULL)
+       ORDER BY sort_no ASC, id ASC`
+    )
+    res.json(successResponse(rows))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('获取学历列表失败: ' + error.message))
+  }
 })
 
 // 4.1 保存学历 POST /etbApi/brace/braceDict/edu/save
-router.post('/braceDict/edu/save', (req, res) => {
-  const { id, name, status } = req.body
-  if (!name) return res.status(400).json(errorResponse('学历名称不能为空'))
+router.post('/braceDict/edu/save', async (req, res) => {
+  try {
+    const { id, name, status } = req.body
+    if (!name) return res.status(400).json(errorResponse('学历名称不能为空'))
 
-  if (id) {
-    const item = dynamicEduList.find(e => e.id === String(id))
-    if (item) {
-      item.name = name
-      if (status !== undefined) item.status = status
+    if (id) {
+      await pool.query(
+        `UPDATE brace_dict SET name = ?, status = COALESCE(?, status), last_update_time = NOW()
+         WHERE CAST(id AS CHAR) = ? AND type = 'edu'`,
+        [name.trim(), status !== undefined ? (status ? 1 : 0) : null, String(id)]
+      )
+      return res.json(successResponse({ success: true }, '学历修改成功'))
     }
-    return res.json(successResponse({ success: true }, '学历修改成功'))
-  }
 
-  const newItem = {
-    id: String(Date.now()),
-    name,
-    status: status ?? 0,
-    sort: dynamicEduList.length + 1
+    const newId = String(Date.now())
+    const [countRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) as cnt FROM brace_dict WHERE type = 'edu'`
+    )
+    const nextSort = Number(countRows[0]?.cnt || 0) + 1
+    await pool.query(
+      `INSERT INTO brace_dict (id, type, name, status, sort_no, insert_time)
+       VALUES (?, 'edu', ?, ?, ?, NOW())`,
+      [newId, name.trim(), status !== undefined ? (status ? 1 : 0) : 1, nextSort]
+    )
+    res.json(successResponse({ id: newId, name: name.trim(), status: 1, sort: nextSort }, '学历添加成功'))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('保存学历失败: ' + error.message))
   }
-  dynamicEduList.push(newItem)
-  res.json(successResponse(newItem, '学历添加成功'))
 })
 
 // 4.2 删除学历 POST /etbApi/brace/braceDict/edu/delete
-router.post('/braceDict/edu/delete', (req, res) => {
-  const { id } = req.body
-  if (!id) return res.status(400).json(errorResponse('缺少学历ID'))
-  dynamicEduList = dynamicEduList.filter(e => e.id !== String(id))
-  res.json(successResponse({ success: true }, '学历删除成功'))
+router.post('/braceDict/edu/delete', async (req, res) => {
+  try {
+    const { id } = req.body
+    if (!id) return res.status(400).json(errorResponse('缺少学历ID'))
+
+    await pool.query(
+      `UPDATE brace_dict SET del_flag = 1, last_update_time = NOW()
+       WHERE CAST(id AS CHAR) = ? AND type = 'edu'`,
+      [String(id)]
+    )
+    res.json(successResponse({ success: true }, '学历删除成功'))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('删除学历失败: ' + error.message))
+  }
 })
 
 // 4.3 切换学历启用/禁用 POST /etbApi/brace/braceDict/edu/toggleStatus
-router.post('/braceDict/edu/toggleStatus', (req, res) => {
-  const { id, status } = req.body
-  if (!id) return res.status(400).json(errorResponse('缺少学历ID'))
-  const item = dynamicEduList.find(e => e.id === String(id))
-  if (item) {
-    item.status = (status === true || status === 1 || status === '1') ? 1 : 0
+router.post('/braceDict/edu/toggleStatus', async (req, res) => {
+  try {
+    const { id, status } = req.body
+    if (!id) return res.status(400).json(errorResponse('缺少学历ID'))
+    const newStatus = (status === true || status === 1 || status === '1') ? 1 : 0
+
+    await pool.query(
+      `UPDATE brace_dict SET status = ?, last_update_time = NOW()
+       WHERE CAST(id AS CHAR) = ? AND type = 'edu'`,
+      [newStatus, String(id)]
+    )
+    res.json(successResponse({ success: true }, '学历状态更新成功'))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('切换学历状态失败: ' + error.message))
   }
-  res.json(successResponse({ success: true }, '学历状态更新成功'))
 })
 
-// 4.9 原生项目字典列表查询 GET /etbApi/brace/braceDict/list?parentId=xxx (严格对齐抓包 HAR)
-const HAR_DICT_MAP: Record<string, any[]> = {
-  // 审查形式
-  '28': [
-    { id: '29', type: 'common', name: '会议审查', code: 'A01', parentId: '28' },
-    { id: '30', type: 'common', name: '函审', code: 'A02', parentId: '28' }
-  ],
-  // 申报矿山建设规模
-  '30': [
-    { id: '1777534261857419266', type: 'common', name: '小型/露天', code: 'B03', parentId: '30' },
-    { id: '31', type: 'common', name: '中型/露天', code: 'B01', parentId: '30' },
-    { id: '1752594205687320577', type: 'common', name: '大型及以上/露天', code: 'B02', parentId: '30' },
-    { id: '1777534357860843522', type: 'common', name: '小型/井工', code: 'B04', parentId: '30' },
-    { id: '1777534581882814465', type: 'common', name: '中型/井工', code: 'B05', parentId: '30' },
-    { id: '1777534627139354626', type: 'common', name: '大型及以上/井工', code: 'B06', parentId: '30' },
-    { id: '1777534787143663618', type: 'common', name: '小型', code: 'B07', parentId: '30' },
-    { id: '1777534819766960130', type: 'common', name: '中型', code: 'B08', parentId: '30' },
-    { id: '1777534850620260353', type: 'common', name: '大型及以上', code: 'B09', parentId: '30' },
-    { id: '1960616139477790721', type: 'common', name: '其他', code: 'B10', parentId: '30' }
-  ],
-  // 主要矿种
-  '32': [
-    { id: '33', type: 'common', name: '煤矿', code: 'C01', parentId: '32' },
-    { id: '1752594044705738753', type: 'common', name: '金属', code: 'C02', parentId: '32' },
-    { id: '1777533589338521602', type: 'common', name: '非金属', code: 'C03', parentId: '32' },
-    { id: '1777534019334373377', type: 'common', name: '矿泉水', code: 'C04', parentId: '32' },
-    { id: '1777533950753308674', type: 'common', name: '地热', code: 'C05', parentId: '32' },
-    { id: '1777534138448412673', type: 'common', name: '煤层气', code: 'C06', parentId: '32' }
-  ],
-  // 评审品目
-  '34': [
-    { id: '36', type: 'common', name: '开发利用方案审查', code: 'D02', parentId: '34' },
-    { id: '37', type: 'common', name: '非法采矿、破坏性采矿造成矿产资源破坏的价值鉴定', code: 'D03', parentId: '34' },
-    { id: '38', type: 'common', name: '压覆报告评审', code: 'D04', parentId: '34' },
-    { id: '39', type: 'common', name: '压覆查询', code: 'D05', parentId: '34' },
-    { id: '40', type: 'common', name: '储量统计质量监控', code: 'D06', parentId: '34' },
-    { id: '41', type: 'common', name: '其他', code: 'D07', parentId: '34' },
-    { id: '1960615227459940353', type: 'common', name: '勘查方案评审', code: 'D08', parentId: '34' },
-    { id: '1960615434952159234', type: 'common', name: '开采方案评审', code: 'D09', parentId: '34' },
-    { id: '35', type: 'common', name: '矿产资源储量报告评审', code: 'D01', parentId: '34' }
-  ],
-  // 申请事由
-  '1787384896661565442': [
-    { id: '1788496607752814593', type: 'common', name: '开发利用方案审查', code: 'E03', parentId: '1787384896661565442' },
-    { id: '1960615675721986050', type: 'common', name: '首次申请', code: 'E11', parentId: '1787384896661565442' },
-    { id: '1976566272178565122', type: 'common', name: '变更开采方式', code: 'E14', parentId: '1787384896661565442' },
-    { id: '1788496555391123457', type: 'common', name: '非法采矿鉴定', code: 'E01', parentId: '1787384896661565442' },
-    { id: '1788496708948787202', type: 'common', name: '涉及权益金出让收益处置', code: 'E04', parentId: '1787384896661565442' },
-    { id: '1788496797494738945', type: 'common', name: '涉及国家权益处置', code: 'E05', parentId: '1787384896661565442' },
-    { id: '1788496891094827010', type: 'common', name: '编制评审开发利用方案审查', code: 'E06', parentId: '1787384896661565442' },
-    { id: '1788496975534555138', type: 'common', name: '探矿权转采矿权', code: 'E07', parentId: '1787384896661565442' },
-    { id: '1788497053598941186', type: 'common', name: '采矿权变更矿种或范围', code: 'E08', parentId: '1787384896661565442' },
-    { id: '1788497225095643138', type: 'common', name: '非油气矿在采矿期间累计查明资源量发生重大', code: 'E09', parentId: '1787384896661565442' },
-    { id: '1788497300035272705', type: 'common', name: '建设项目压覆重要矿产', code: 'E10', parentId: '1787384896661565442' },
-    { id: '1960615716855525377', type: 'common', name: '延续申请', code: 'E12', parentId: '1787384896661565442' },
-    { id: '1960615881481957377', type: 'common', name: '变更申请（变更勘查区域、含合并或分立）', code: 'E13', parentId: '1787384896661565442' },
-    { id: '1960615957138812930', type: 'common', name: '勘查方案重大调整', code: 'E15', parentId: '1787384896661565442' },
-    { id: '1988519337571954689', type: 'common', name: '财政出资项目矿产资源储量管理', code: 'E16', parentId: '1787384896661565442' }
-  ]
-}
-
-router.get('/braceDict/list', (req, res) => {
-  const parentId = String(req.query.parentId || '')
-  const data = HAR_DICT_MAP[parentId] || []
-  res.json(successResponse(data))
-})
-
-// 5. 项目字典树 GET /etbApi/brace/braceDict/tree
-let dynamicDictTree = [
-  {
-    id: '100',
-    name: '申报事由',
-    code: 'APPLY_REASON',
-    children: [
-      { id: '1001', name: '首次申请', code: 'FIRST' },
-      { id: '1002', name: '变更申请', code: 'CHANGE' },
-      { id: '1003', name: '复核申请', code: 'RECHECK' }
-    ]
-  },
-  {
-    id: '200',
-    name: '矿产类别',
-    code: 'MINERAL_TYPE',
-    children: [
-      { id: '2001', name: '能源矿产（煤炭）', code: 'COAL' },
-      { id: '2002', name: '金属矿产（稀土、铜、铁）', code: 'METAL' },
-      { id: '2003', name: '非金属矿产（萤石、高岭土）', code: 'NON_METAL' },
-      { id: '2004', name: '水气矿产', code: 'WATER_GAS' }
-    ]
-  },
-  {
-    id: '300',
-    name: '评审地点/会议室',
-    code: 'EVAL_ROOM',
-    children: [
-      { id: '3001', name: '储量评审中心316会议室', code: 'ROOM_316' },
-      { id: '3002', name: '自治区地调院402多功能厅', code: 'ROOM_402' },
-      { id: '3003', name: '矿区现场核查评审', code: 'FIELD' }
-    ]
+// 4.9 原生项目字典列表查询 GET /etbApi/brace/braceDict/list?parentId=xxx (对接真实 MySQL brace_dict)
+router.get('/braceDict/list', async (req, res) => {
+  try {
+    const parentId = String(req.query.parentId || '')
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as id, type, name, code, CAST(parent_id AS CHAR) as parentId, IFNULL(status, 1) as status
+       FROM brace_dict
+       WHERE CAST(parent_id AS CHAR) = ? AND (del_flag = 0 OR del_flag IS NULL)
+       ORDER BY sort_no ASC, id ASC`,
+      [parentId]
+    )
+    res.json(successResponse(rows))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('获取字典列表失败: ' + error.message))
   }
-]
-
-router.get('/braceDict/tree', (_req, res) => {
-  res.json(successResponse(dynamicDictTree))
 })
 
-// 5.1 保存字典节点 POST /etbApi/brace/braceDict/save
-router.post('/braceDict/save', (req, res) => {
-  const { id, name, code, parentId } = req.body
-  if (!name) return res.status(400).json(errorResponse('字典名称不能为空'))
+// 5. 项目字典树 GET /etbApi/brace/braceDict/tree (对接真实 MySQL brace_dict)
+router.get('/braceDict/tree', async (_req, res) => {
+  try {
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as id, name, code, CAST(parent_id AS CHAR) as parentId, grade, IFNULL(status, 1) as status, sort_no
+       FROM brace_dict
+       WHERE type = 'common' AND (del_flag = 0 OR del_flag IS NULL)
+       ORDER BY sort_no ASC, id ASC`
+    )
 
-  if (id) {
-    const updateNode = (nodes: any[]): boolean => {
-      for (const n of nodes) {
-        if (n.id === String(id)) {
-          n.name = name
-          if (code) n.code = code
-          return true
-        }
-        if (n.children && updateNode(n.children)) return true
+    const rootNodes: any[] = []
+    const childMap: Record<string, any[]> = {}
+
+    for (const r of rows) {
+      const item = { ...r, children: [] }
+      if (!r.parentId || r.parentId === '0') {
+        rootNodes.push(item)
+      } else {
+        if (!childMap[r.parentId]) childMap[r.parentId] = []
+        childMap[r.parentId].push(item)
       }
-      return false
     }
-    updateNode(dynamicDictTree)
-    return res.json(successResponse({ success: true }, '字典更新成功'))
-  }
 
-  const newNode = {
-    id: String(Date.now()),
-    name,
-    code: code || 'DICT_' + Math.floor(Math.random() * 1000),
-    children: []
-  }
-
-  if (parentId) {
-    const parent = dynamicDictTree.find(n => n.id === String(parentId))
-    if (parent) {
-      if (!parent.children) parent.children = []
-      parent.children.push(newNode)
-    } else {
-      dynamicDictTree.push(newNode)
+    for (const root of rootNodes) {
+      if (childMap[root.id]) {
+        root.children = childMap[root.id]
+      }
     }
-  } else {
-    dynamicDictTree.push(newNode)
-  }
 
-  res.json(successResponse(newNode, '新增字典节点成功'))
+    res.json(successResponse(rootNodes))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('获取项目字典树失败: ' + error.message))
+  }
 })
 
-// 5.2 删除字典节点 POST /etbApi/brace/braceDict/delete
-router.post('/braceDict/delete', (req, res) => {
-  const { id } = req.body
-  if (!id) return res.status(400).json(errorResponse('缺少字典ID'))
+// 5.1 保存字典节点 POST /etbApi/brace/braceDict/save (对接真实 MySQL brace_dict)
+router.post('/braceDict/save', async (req, res) => {
+  try {
+    const { id, name, code, parentId } = req.body
+    if (!name) return res.status(400).json(errorResponse('字典名称不能为空'))
 
-  dynamicDictTree = dynamicDictTree.filter(n => {
-    if (n.id === String(id)) return false
-    if (n.children) {
-      n.children = n.children.filter((c: any) => c.id !== String(id))
+    if (id) {
+      await pool.query(
+        `UPDATE brace_dict SET name = ?, code = COALESCE(?, code), last_update_time = NOW()
+         WHERE CAST(id AS CHAR) = ?`,
+        [name.trim(), code ? code.trim() : null, String(id)]
+      )
+      return res.json(successResponse({ success: true }, '字典更新成功'))
     }
-    return true
-  })
 
-  res.json(successResponse({ success: true }, '删除字典节点成功'))
+    const newId = String(Date.now())
+    const pId = parentId ? String(parentId) : '0'
+    const grade = pId !== '0' ? 1 : 0
+    const finalCode = code || 'DICT_' + Math.floor(100 + Math.random() * 900)
+
+    await pool.query(
+      `INSERT INTO brace_dict (id, type, name, code, parent_id, grade, status, sort_no, insert_time)
+       VALUES (?, 'common', ?, ?, ?, ?, 1, 1, NOW())`,
+      [newId, name.trim(), finalCode, pId, grade]
+    )
+
+    res.json(successResponse({ id: newId, name: name.trim(), code: finalCode, parentId: pId, children: [] }, '新增字典节点成功'))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('保存字典节点失败: ' + error.message))
+  }
+})
+
+// 5.2 删除字典节点 POST /etbApi/brace/braceDict/delete (对接真实 MySQL brace_dict)
+router.post('/braceDict/delete', async (req, res) => {
+  try {
+    const { id } = req.body
+    if (!id) return res.status(400).json(errorResponse('缺少字典ID'))
+
+    await pool.query(
+      `UPDATE brace_dict SET del_flag = 1, last_update_time = NOW()
+       WHERE CAST(id AS CHAR) = ? OR CAST(parent_id AS CHAR) = ?`,
+      [String(id), String(id)]
+    )
+
+    res.json(successResponse({ success: true }, '删除字典成功'))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('删除字典失败: ' + error.message))
+  }
 })
 
 // 6. 短信群发分页与详情 GET /etbApi/brace/bulk-sms/page & detail-page

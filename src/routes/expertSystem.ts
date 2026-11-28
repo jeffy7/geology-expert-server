@@ -7,7 +7,6 @@ import { pool } from '../config/db'
 import { successResponse, errorResponse } from '../types'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
 import { NATIVE_AREA_TREE, NATIVE_MAJOR_TREE, NATIVE_ENT_NAMES } from '../constants/nativeDictionaries'
-import { dynamicLearnMajorTree, dynamicEduList } from './dictTools'
 import { resolveRequestUser } from '../middleware/auth'
 
 // ==============================================================================
@@ -1594,12 +1593,11 @@ router.post('/expertInfoBase/update', async (req, res) => {
 
     let resolvedStudyMajor: string | null = null
     if (studyMajorName) {
-      const foundStudy = dynamicLearnMajorTree.find(m => m.name === studyMajorName)
-      if (foundStudy) {
-        resolvedStudyMajor = String(foundStudy.id)
-      } else {
-        resolvedStudyMajor = '21'
-      }
+      const [smRows] = await pool.query<RowDataPacket[]>(
+        `SELECT CAST(id AS CHAR) as id FROM brace_dict WHERE type = 'learn_major' AND name = ? LIMIT 1`,
+        [studyMajorName]
+      )
+      resolvedStudyMajor = smRows[0]?.id || null
     }
 
     await pool.query(
@@ -1904,6 +1902,13 @@ router.post('/expertInfoBase/import', upload.single('file'), async (req, res) =>
       dbExistingPhones = new Set(existingPhoneRows.map(r => String(r.phone).trim()))
     }
 
+    const [dbEduRows] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as id, name FROM brace_dict WHERE type = 'edu' AND (del_flag = 0 OR del_flag IS NULL)`
+    )
+    const [dbLearnMajorRows] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as id, name FROM brace_dict WHERE type = 'learn_major' AND (del_flag = 0 OR del_flag IS NULL)`
+    )
+
     const batchSeenPhones = new Set<string>()
     const failRows: { rowNum: number, errors: string[] }[] = []
     const validRows: any[] = []
@@ -2039,7 +2044,7 @@ router.post('/expertInfoBase/import', upload.single('file'), async (req, res) =>
         else if (degreeText === '大专' || degreeText === '专科') degreeId = '17'
         else if (degreeText === '中专' || degreeText === '中专及其他') degreeId = '18'
         else {
-          const foundEdu = dynamicEduList.find(e => e.name === degreeText)
+          const foundEdu = dbEduRows.find((e: any) => e.name === degreeText)
           if (foundEdu) degreeId = foundEdu.id
         }
         if (!degreeId) {
@@ -2053,17 +2058,7 @@ router.post('/expertInfoBase/import', upload.single('file'), async (req, res) =>
       if (!studyMajorText) {
         rowErrors.push('所学专业不能为空')
       } else {
-        const searchTree = (nodes: any[]): any => {
-          for (const node of nodes) {
-            if (node.name === studyMajorText) return node
-            if (node.children && node.children.length > 0) {
-              const res = searchTree(node.children)
-              if (res) return res
-            }
-          }
-          return null
-        }
-        const foundStudy = searchTree(dynamicLearnMajorTree)
+        const foundStudy = dbLearnMajorRows.find((m: any) => m.name === studyMajorText)
         if (foundStudy) {
           studyMajorId = String(foundStudy.id)
         } else {

@@ -5,6 +5,7 @@ import { sendTtsVoice } from '../services/vms'
 import { voiceBoxService } from '../services/voiceBox'
 import { noticeQueueService } from '../services/noticeQueue'
 import { NATIVE_MAJOR_TREE, NATIVE_AREA_TREE } from '../constants/nativeDictionaries'
+import { resolveRequestUser } from '../middleware/auth'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
 
 const router = Router()
@@ -1499,7 +1500,7 @@ router.post('/extractPreRule/extract', async (req, res) => {
     if (leaderCandidates.length < Number(leaderNum)) {
       const [fallbackL] = await pool.query<RowDataPacket[]>(
         `SELECT b.id, b.ei_name, b.phone, b.ent_name, b.area_text,
-                COALESCE((SELECT br.rank_name FROM expert_info_rank r JOIN brace_rank br ON r.rank_id = br.id WHERE r.ei_id = b.id LIMIT 1), '高级工程师') as rank_name,
+                COALESCE((SELECT rank_name FROM expert_info_major WHERE ei_id = b.id AND rank_name IS NOT NULL LIMIT 1), '高级') as rank_name,
                 COALESCE((SELECT major_name FROM expert_info_major WHERE ei_id = b.id LIMIT 1), b.study_major_name, ?) as major_name
          FROM expert_info_base b
          WHERE ${baseWhere}
@@ -1538,7 +1539,7 @@ router.post('/extractPreRule/extract', async (req, res) => {
 
     let [memberCandidates] = await pool.query<RowDataPacket[]>(
       `SELECT b.id, b.ei_name, b.phone, b.ent_name, b.area_text,
-              COALESCE((SELECT br.rank_name FROM expert_info_rank r JOIN brace_rank br ON r.rank_id = br.id WHERE r.ei_id = b.id LIMIT 1), '高级工程师') as rank_name,
+              COALESCE((SELECT rank_name FROM expert_info_major WHERE ei_id = b.id AND rank_name IS NOT NULL LIMIT 1), '高级') as rank_name,
               COALESCE((SELECT major_name FROM expert_info_major WHERE ei_id = b.id LIMIT 1), b.study_major_name, '地质矿产') as major_name
        FROM expert_info_base b
        WHERE ${memberWhere}
@@ -1608,7 +1609,7 @@ router.post('/extractPreRule/previewMatch', async (req, res) => {
   try {
     const { avoidCompanies = [], avoidExpertIds = [] } = req.body
     let queryStr = `SELECT CAST(b.id AS CHAR) as id, b.ei_name as name, b.phone, b.id_number as cardNo, b.ent_name as company,
-                           COALESCE((SELECT br.rank_name FROM expert_info_rank r JOIN brace_rank br ON r.rank_id = br.id WHERE r.ei_id = b.id LIMIT 1), '高级工程师') as title,
+                           COALESCE((SELECT rank_name FROM expert_info_major WHERE ei_id = b.id AND rank_name IS NOT NULL LIMIT 1), '高级') as title,
                            COALESCE((SELECT major_name FROM expert_info_major WHERE ei_id = b.id LIMIT 1), b.study_major_name, '矿产地质勘查') as major
                     FROM expert_info_base b
                     WHERE (b.if_stop = 0 OR b.if_stop IS NULL) AND (b.if_leave = 0 OR b.if_leave IS NULL)`
@@ -2317,35 +2318,66 @@ router.get('/extractRuleAudit/getInfo', async (req, res) => {
 router.post('/extractRuleAudit/audit', async (req, res) => {
   try {
     const { applyId, ruleId, auditState, auditCode, auditRemark, auditComment, comment } = req.body
-    const targetId = ruleId || applyId
+    const targetId = String(ruleId || applyId || '')
     if (!targetId) {
       return res.status(400).json(errorResponse('缺少待审核规则ID'))
     }
 
+    const operator = resolveRequestUser(req)
     // 前端审核操作：1-审核通过, 2-驳回
     const rawState = Number(auditState ?? auditCode)
     const isPass = rawState === 1
     const finalState = isPass ? 1 : 2
     const memo = auditRemark || auditComment || comment || (isPass ? '同意抽取申请' : '驳回抽取申请')
 
+    // 查出关联的 realRuleId 与 projectId
+    const [snapRows] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as applyId, CAST(rule_id AS CHAR) as ruleId, CAST(project_id AS CHAR) as projectId
+       FROM extract_rule_apply_snapshot
+       WHERE CAST(id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ? OR CAST(project_id AS CHAR) = ?
+       ORDER BY id DESC LIMIT 1`,
+      [targetId, targetId, targetId]
+    )
+    const actualRuleId = snapRows[0]?.ruleId || targetId
+    const actualProjectId = snapRows[0]?.projectId || ''
+
     // 1. 更新 extract_rule 表 (1: 审批通过, 2: 审批未通过)
     await pool.query(
-      `UPDATE extract_rule SET audit_state = ?, last_update_time = NOW() WHERE id = ?`,
-      [finalState, targetId]
+      `UPDATE extract_rule SET audit_state = ?, last_update_time = NOW()
+       WHERE CAST(id AS CHAR) = ? OR (CAST(project_id AS CHAR) = ? AND event_type = 1)`,
+      [finalState, actualRuleId, actualProjectId]
     )
 
-    // 2. 更新 extract_rule_snapshot 表
+    // 2. 更新 extract_rule_apply_snapshot 与 extract_rule_snapshot 表
     await pool.query(
-      `UPDATE extract_rule_snapshot SET audit_state = ? WHERE rule_id = ?`,
-      [finalState, targetId]
-    )
+      `UPDATE extract_rule_apply_snapshot SET audit_state = ?
+       WHERE CAST(id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ?`,
+      [finalState, targetId, actualRuleId]
+    ).catch(() => {})
+
+    await pool.query(
+      `UPDATE extract_rule_snapshot SET audit_state = ?
+       WHERE CAST(rule_id AS CHAR) = ?`,
+      [finalState, actualRuleId]
+    ).catch(() => {})
 
     // 3. 记录审批流水 audit_record (audit_result: 1通过, 0不通过)
+    const auditRecordId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
     await pool.query(
-      `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_comment, audit_user_name, audit_time)
-       VALUES (?, ?, '审查科科长审批', ?, ?, '审查科审批员', NOW())`,
-      [Date.now().toString(), targetId, isPass ? 1 : 0, memo]
+      `INSERT INTO audit_record (id, business_id, business_key, task_name, audit_result, audit_comment, audit_user_id, audit_user_name, audit_time)
+       VALUES (?, ?, 'zjk_rule_audit_apply', '审查科抽取规则审批', ?, ?, ?, ?, NOW())`,
+      [auditRecordId, actualRuleId, isPass ? 1 : 0, memo, operator.id, operator.name]
     )
+
+    // 同步向 project_operator 写入一条审核操作记录
+    if (actualProjectId) {
+      const opId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
+      await pool.query(
+        `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, incident, content)
+         VALUES (?, ?, NOW(), ?, ?, 1, ?)`,
+        [opId, actualProjectId, operator.id, operator.name, `审查科${isPass ? '审核通过' : '驳回'}抽取规则：${memo}`]
+      ).catch(() => {})
+    }
 
     res.json(successResponse(null, isPass ? '抽取申请审批已通过！' : '抽取申请已被驳回！'))
   } catch (error: any) {

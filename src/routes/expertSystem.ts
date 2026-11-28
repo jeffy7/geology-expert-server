@@ -1359,16 +1359,113 @@ router.post('/expertInfoBase/toggleStatus', async (req, res) => {
   }
 })
 
+/**
+ * 请假审批通过联动：自动回避该专家在中签且未完结项目中的席位，并初始化补抽 (avoidanceByLeave)
+ */
+async function syncAvoidanceByLeave(leaveId: string | number) {
+  try {
+    // 1. 获取请假记录
+    const [leaveRows] = await pool.query<RowDataPacket[]>(
+      `SELECT l.id, l.ei_id, l.start_time, l.end_time, b.ei_name
+       FROM expert_info_leave l
+       LEFT JOIN expert_info_base b ON l.ei_id = b.id
+       WHERE CAST(l.id AS CHAR) = ? LIMIT 1`,
+      [String(leaveId)]
+    )
+    if (!leaveRows || leaveRows.length === 0) return { affectedCount: 0 }
+
+    const leave = leaveRows[0]
+    const eiId = String(leave.ei_id)
+    const startTime = leave.start_time
+    const endTime = leave.end_time
+
+    // 2. 查询该专家中签的记录（extract_rule_result 中未标记回避的项）
+    // 筛选：项目未完结 (complete_status != 1)，且评审时间与请假时间重叠或未指定评审时间
+    const [matchedResults] = await pool.query<RowDataPacket[]>(
+      `SELECT r.id as resultId, r.project_id as projectId, r.rule_id as ruleId,
+              p.project_name as projectName, p.complete_status, p.bid_evaluation_time
+       FROM extract_rule_result r
+       LEFT JOIN project p ON r.project_id = p.id
+       LEFT JOIN biz_project bp ON r.project_id = bp.id
+       WHERE CAST(r.ei_id AS CHAR) = ?
+         AND (r.avoidance_flag = 0 OR r.avoidance_flag IS NULL)
+         AND (
+           (p.complete_status IS NULL OR p.complete_status = 0)
+         )
+         AND (
+           (p.bid_evaluation_time IS NOT NULL AND p.bid_evaluation_time >= ? AND p.bid_evaluation_time <= ?)
+           OR (bp.review_time IS NOT NULL AND bp.review_time >= ? AND bp.review_time <= ?)
+           OR (p.bid_evaluation_time IS NULL AND bp.review_time IS NULL)
+         )`,
+      [eiId, startTime, endTime, startTime, endTime]
+    )
+
+    let affectedCount = 0
+    for (const item of matchedResults) {
+      const projectId = String(item.projectId)
+
+      // 检查项目是否已有未完成的补抽规则 (event_type = 2 且 extract_state != 2)
+      const [unfinishedSext] = await pool.query<RowDataPacket[]>(
+        `SELECT CAST(id AS CHAR) as id, extract_state FROM extract_rule
+         WHERE CAST(project_id AS CHAR) = ? AND event_type = 2 AND extract_state != 2
+         ORDER BY id DESC LIMIT 1`,
+        [projectId]
+      )
+
+      let sextRuleId = unfinishedSext[0]?.id
+      if (!sextRuleId) {
+        sextRuleId = Date.now().toString() + Math.floor(100 + Math.random() * 900)
+        await pool.query(
+          `INSERT INTO extract_rule (id, project_id, event_type, audit_state, extract_state, insert_time)
+           VALUES (?, ?, 2, 1, 0, NOW())`,
+          [sextRuleId, projectId]
+        )
+        await pool.query(
+          `INSERT INTO extract_rule_apply_snapshot (id, project_id, rule_id, event_type, audit_state, insert_time)
+           VALUES (?, ?, ?, 2, 1, NOW())`,
+          [Date.now().toString() + Math.floor(100 + Math.random() * 900), projectId, sextRuleId]
+        ).catch(() => {})
+      }
+
+      // 标记当前抽签结果回避
+      const remark = `专家【${leave.ei_name || eiId}】请假审批通过，系统自动标记回避并触发补抽`
+      await pool.query(
+        `UPDATE extract_rule_result
+         SET avoidance_flag = 1, participate_state = 2, avoidance_remark = ?, avoidance_time = NOW(), sext_rule_id = ?
+         WHERE id = ?`,
+        [remark, sextRuleId, item.resultId]
+      )
+
+      // 更新 biz_project 状态（若存在）
+      await pool.query(
+        `UPDATE biz_project SET confirmed_count = GREATEST(0, confirmed_count - 1) WHERE id = ?`,
+        [projectId]
+      ).catch(() => {})
+
+      affectedCount++
+    }
+
+    // 解锁专家并保持休假标志
+    await pool.query(`UPDATE expert_info_base SET if_lock = 0, if_leave = 1 WHERE CAST(id AS CHAR) = ?`, [eiId])
+
+    return { affectedCount, matchedCount: matchedResults.length }
+  } catch (err: any) {
+    console.error('syncAvoidanceByLeave error:', err)
+    return { affectedCount: 0, error: err.message }
+  }
+}
+
 // 12. 专家请假审批 POST /etbApi/expert-system/expertInfoLeave/audit
 router.post('/expertInfoLeave/audit', async (req, res) => {
   try {
     const { id, auditState } = req.body
     await pool.query(
-      `UPDATE expert_info_leave SET audit_state = ? WHERE CAST(id AS CHAR) = ?`,
+      `UPDATE expert_info_leave SET audit_state = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?`,
       [auditState, String(id)]
     )
 
-    // 若通过，将专家状态置为休假 (if_leave = 1)
+    let affectedCount = 0
+    // 若通过，将专家状态置为休假 (if_leave = 1) 并自动联动回避与补抽
     if (auditState === 1) {
       await pool.query(
         `UPDATE expert_info_base b
@@ -1377,9 +1474,15 @@ router.post('/expertInfoLeave/audit', async (req, res) => {
          WHERE CAST(l.id AS CHAR) = ?`,
         [String(id)]
       )
+
+      const syncResult = await syncAvoidanceByLeave(id)
+      affectedCount = syncResult.affectedCount
     }
 
-    res.json(successResponse({ success: true }, '请假审批处理完成'))
+    const tip = auditState === 1
+      ? `请假审批通过并置为休假状态${affectedCount > 0 ? `，已自动同步回避 ${affectedCount} 个中签项目席位并初始化补抽` : ''}`
+      : '请假审批已驳回'
+    res.json(successResponse({ success: true, affectedCount }, tip))
   } catch (error: any) {
     res.status(500).json(errorResponse('请假审批异常: ' + error.message))
   }
@@ -2417,9 +2520,10 @@ router.put('/expertInfoLeave/audit', async (req, res) => {
   try {
     const { id, auditState } = req.body
     await pool.query(
-      `UPDATE expert_info_leave SET audit_state = ? WHERE CAST(id AS CHAR) = ?`,
+      `UPDATE expert_info_leave SET audit_state = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?`,
       [auditState, String(id)]
     )
+    let affectedCount = 0
     if (auditState === 1) {
       await pool.query(
         `UPDATE expert_info_base b
@@ -2428,8 +2532,13 @@ router.put('/expertInfoLeave/audit', async (req, res) => {
          WHERE CAST(l.id AS CHAR) = ?`,
         [String(id)]
       )
+      const syncResult = await syncAvoidanceByLeave(id)
+      affectedCount = syncResult.affectedCount
     }
-    res.json(successResponse({ success: true }, '请假审批处理完成'))
+    const tip = auditState === 1
+      ? `请假审批通过并置为休假状态${affectedCount > 0 ? `，已自动同步回避 ${affectedCount} 个中签项目席位并初始化补抽` : ''}`
+      : '请假审批已驳回'
+    res.json(successResponse({ success: true, affectedCount }, tip))
   } catch (error: any) {
     res.status(500).json(errorResponse(error.message))
   }

@@ -6,6 +6,7 @@ import { voiceBoxService } from '../services/voiceBox'
 import { noticeQueueService } from '../services/noticeQueue'
 import { NATIVE_MAJOR_TREE, NATIVE_AREA_TREE } from '../constants/nativeDictionaries'
 import { resolveRequestUser, requireRoles } from '../middleware/auth'
+import { AREA_DICT_MAP, MAJOR_DICT_MAP } from './expertSystem'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
 
 const router = Router()
@@ -1459,8 +1460,8 @@ router.post('/extractPreRule/extract', async (req, res) => {
     const { ruleId, projectId, totalExpertNum = 5, leaderMajor, leaderArea, leaderNum = 1, memberMajors = [], avoidUnits = [], avoidExpertIds = [] } = req.body
     const targetProjectId = projectId || ruleId
 
-    // 1. 基础回避与状态过滤
-    let baseWhere = `(b.if_stop = 0 OR b.if_stop IS NULL) AND (b.if_leave = 0 OR b.if_leave IS NULL)`
+    // 1. 基础回避与在库可用状态过滤
+    let baseWhere = `(b.if_stop = 0 OR b.if_stop IS NULL) AND (b.if_leave = 0 OR b.if_leave IS NULL) AND (b.if_black = 0 OR b.if_black IS NULL)`
     const baseParams: any[] = []
     if (avoidUnits && avoidUnits.length > 0) {
       baseWhere += ` AND (b.ent_name IS NULL OR b.ent_name NOT IN (${avoidUnits.map(() => '?').join(',')}))`
@@ -1471,99 +1472,159 @@ router.post('/extractPreRule/extract', async (req, res) => {
       baseParams.push(...avoidExpertIds.map(String))
     }
 
-    // 2. 检查组长候选池与模拟抽取
-    let leaderWhere = `${baseWhere}`
-    const leaderParams = [...baseParams]
-    if (leaderMajor) {
-      leaderWhere += ` AND (b.study_major_name LIKE ? OR b.study_major LIKE ? OR b.id IN (
-        SELECT DISTINCT m.ei_id FROM expert_info_major m WHERE m.major_name LIKE ? OR m.major_code LIKE ?
-      ))`
-      leaderParams.push(`%${leaderMajor}%`, `%${leaderMajor}%`, `%${leaderMajor}%`, `%${leaderMajor}%`)
+    // 通用子过滤条件构建工具：严格匹配专业与地区
+    const buildFilterClause = (majorVal: string, areaVal: any) => {
+      let clause = ''
+      const params: any[] = []
+
+      // 专业条件 (支持 A-A01, A01, 地质矿产（煤炭）)
+      if (majorVal) {
+        const mKey = String(majorVal).trim()
+        const mInfo = MAJOR_DICT_MAP[mKey]
+        const shortMajor = mInfo?.shortCode || (mKey.includes('-') ? mKey.split('-').pop() : mKey) || mKey
+        const majorName = mInfo?.name || lookupMajorName(mKey) || mKey
+
+        clause += ` AND (
+          m.major_code = ? OR m.major_code = ? OR m.major_code LIKE ?
+          OR m.major_name = ? OR m.major_name LIKE ?
+          OR b.study_major_name LIKE ?
+        )`
+        params.push(mKey, shortMajor, `%${shortMajor}%`, majorName, `%${majorName}%`, `%${majorName}%`)
+      }
+
+      // 地区条件 (支持 A-A01, A01, 呼和浩特市, ['呼和浩特市'], 支持选全区/不限地区)
+      if (areaVal) {
+        const areaArr = (Array.isArray(areaVal) ? areaVal : [areaVal]).filter(Boolean)
+        const validAreas = areaArr.filter(a => a && a !== 'A' && a !== '内蒙古自治区' && a !== '不限地区')
+        if (validAreas.length > 0) {
+          const areaOrs: string[] = []
+          for (const aKey of validAreas) {
+            const rawA = String(aKey).trim()
+            const cleanA = rawA.includes('；') ? rawA.split('；').pop()! : rawA.includes('/') ? rawA.split('/').pop()! : rawA
+            const aInfo = AREA_DICT_MAP[cleanA] || AREA_DICT_MAP[rawA]
+            const shortArea = aInfo?.shortCode || (cleanA.includes('-') ? cleanA.split('-').pop() : cleanA) || cleanA
+            const cityName = aInfo?.name || cleanA
+
+            areaOrs.push(`(b.area_code = ? OR b.area_code = ? OR b.area_code LIKE ? OR b.area_text = ? OR b.area_text LIKE ?)`)
+            params.push(cleanA, shortArea, `%${shortArea}%`, cityName, `%${cityName}%`)
+          }
+          if (areaOrs.length > 0) {
+            clause += ` AND (${areaOrs.join(' OR ')})`
+          }
+        }
+      }
+
+      return { clause, params }
     }
 
+    // 2. 严格核算组长候选池与模拟抽取
+    const reqLeaderNum = Number(leaderNum !== undefined ? leaderNum : 1)
+    let leaderWhere = `${baseWhere} AND b.leader = 1`
+    const leaderParams = [...baseParams]
+
+    const leaderFilter = buildFilterClause(leaderMajor, leaderArea)
+    leaderWhere += leaderFilter.clause
+    leaderParams.push(...leaderFilter.params)
+
     const [lCountRows] = await pool.query<RowDataPacket[]>(
-      `SELECT COUNT(*) as count FROM expert_info_base b WHERE ${leaderWhere}`,
+      `SELECT COUNT(DISTINCT b.id) as count 
+       FROM expert_info_base b
+       LEFT JOIN expert_info_major m ON b.id = m.ei_id
+       WHERE ${leaderWhere}`,
       leaderParams
     )
     const leaderCount = Number(lCountRows[0]?.count || 0)
 
     let [leaderCandidates] = await pool.query<RowDataPacket[]>(
-      `SELECT b.id, b.ei_name, b.phone, b.ent_name, b.area_text,
+      `SELECT DISTINCT b.id, b.ei_name, b.phone, b.ent_name, b.area_text,
+              COALESCE((SELECT rank_name FROM expert_info_major WHERE ei_id = b.id AND rank_name IS NOT NULL LIMIT 1), '正高级工程师') as rank_name,
               COALESCE((SELECT major_name FROM expert_info_major WHERE ei_id = b.id LIMIT 1), b.study_major_name, ?) as major_name
        FROM expert_info_base b
+       LEFT JOIN expert_info_major m ON b.id = m.ei_id
        WHERE ${leaderWhere}
-       ORDER BY (CASE WHEN COALESCE(b.leader, 2) = 1 THEN 0 ELSE 1 END), RAND()
-       LIMIT ?`,
-      [leaderMajor || '地质矿产', ...leaderParams, Math.max(1, Number(leaderNum))]
-    )
-
-    if (leaderCandidates.length < Number(leaderNum)) {
-      const [fallbackL] = await pool.query<RowDataPacket[]>(
-        `SELECT b.id, b.ei_name, b.phone, b.ent_name, b.area_text,
-                COALESCE((SELECT rank_name FROM expert_info_major WHERE ei_id = b.id AND rank_name IS NOT NULL LIMIT 1), '高级') as rank_name,
-                COALESCE((SELECT major_name FROM expert_info_major WHERE ei_id = b.id LIMIT 1), b.study_major_name, ?) as major_name
-         FROM expert_info_base b
-         WHERE ${baseWhere}
-         ORDER BY (CASE WHEN COALESCE(b.leader, 2) = 1 THEN 0 ELSE 1 END), RAND()
-         LIMIT ?`,
-        [leaderMajor || '地质矿产', ...baseParams, Math.max(1, Number(leaderNum))]
-      )
-      if (fallbackL.length > 0) {
-        leaderCandidates = fallbackL
-      }
-    }
-
-    // 3. 检查组员候选池与模拟抽取
-    let totalMemberNeeded = 0
-    if (Array.isArray(memberMajors) && memberMajors.length > 0) {
-      for (const m of memberMajors) {
-        totalMemberNeeded += Number(m.num || 1)
-      }
-    } else {
-      totalMemberNeeded = Math.max(1, Number(totalExpertNum) - Number(leaderNum))
-    }
-
-    const excludeLeaderIds = leaderCandidates.map(l => String(l.id))
-    let memberWhere = `${baseWhere}`
-    const memberParams = [...baseParams]
-    if (excludeLeaderIds.length > 0) {
-      memberWhere += ` AND CAST(b.id AS CHAR) NOT IN (${excludeLeaderIds.map(() => '?').join(',')})`
-      memberParams.push(...excludeLeaderIds)
-    }
-
-    const [mCountRows] = await pool.query<RowDataPacket[]>(
-      `SELECT COUNT(*) as count FROM expert_info_base b WHERE ${memberWhere}`,
-      memberParams
-    )
-    const memberAvailable = Number(mCountRows[0]?.count || 0)
-
-    let [memberCandidates] = await pool.query<RowDataPacket[]>(
-      `SELECT b.id, b.ei_name, b.phone, b.ent_name, b.area_text,
-              COALESCE((SELECT rank_name FROM expert_info_major WHERE ei_id = b.id AND rank_name IS NOT NULL LIMIT 1), '高级') as rank_name,
-              COALESCE((SELECT major_name FROM expert_info_major WHERE ei_id = b.id LIMIT 1), b.study_major_name, '地质矿产') as major_name
-       FROM expert_info_base b
-       WHERE ${memberWhere}
        ORDER BY RAND()
        LIMIT ?`,
-      [...memberParams, Math.max(1, totalMemberNeeded)]
+      [lookupMajorName(leaderMajor) || '地质矿产', ...leaderParams, Math.max(1, reqLeaderNum)]
     )
 
-    // 4. 组装模拟抽中名单 (Dry-Run, 纯内存返回，不写入 extract_rule_result)
+    // 3. 严格核算组员每个槽位的候选池与模拟抽取
+    const excludeEiIds = leaderCandidates.map(l => String(l.id))
+    const memberCandidates: any[] = []
+    let totalMemberNeeded = 0
+    let totalMemberAvailable = 0
+    let allMemberSlotsSatisfied = true
+
+    const slots = Array.isArray(memberMajors) && memberMajors.length > 0
+      ? memberMajors
+      : [{ major: leaderMajor || '', areas: leaderArea || '', num: Math.max(1, Number(totalExpertNum) - reqLeaderNum) }]
+
+    for (let idx = 0; idx < slots.length; idx++) {
+      const slot = slots[idx]
+      const slotNum = Math.max(1, Number(slot.num || 1))
+      totalMemberNeeded += slotNum
+
+      let slotWhere = `${baseWhere} AND (b.leader = 2 OR b.leader = 0 OR b.leader IS NULL)`
+      const slotParams = [...baseParams]
+
+      if (excludeEiIds.length > 0) {
+        slotWhere += ` AND CAST(b.id AS CHAR) NOT IN (${excludeEiIds.map(() => '?').join(',')})`
+        slotParams.push(...excludeEiIds)
+      }
+
+      const slotFilter = buildFilterClause(slot.major, slot.areas)
+      slotWhere += slotFilter.clause
+      slotParams.push(...slotFilter.params)
+
+      // 查询该组员槽位的可用人数
+      const [slotCountRows] = await pool.query<RowDataPacket[]>(
+        `SELECT COUNT(DISTINCT b.id) as count 
+         FROM expert_info_base b
+         LEFT JOIN expert_info_major m ON b.id = m.ei_id
+         WHERE ${slotWhere}`,
+        slotParams
+      )
+      const slotCount = Number(slotCountRows[0]?.count || 0)
+      totalMemberAvailable += slotCount
+
+      if (slotCount < slotNum) {
+        allMemberSlotsSatisfied = false
+      }
+
+      // 从该槽位候选池中抽取指定人数
+      const [slotDraws] = await pool.query<RowDataPacket[]>(
+        `SELECT DISTINCT b.id, b.ei_name, b.phone, b.ent_name, b.area_text,
+                COALESCE((SELECT rank_name FROM expert_info_major WHERE ei_id = b.id AND rank_name IS NOT NULL LIMIT 1), '高级工程师') as rank_name,
+                COALESCE((SELECT major_name FROM expert_info_major WHERE ei_id = b.id LIMIT 1), b.study_major_name, ?) as major_name
+         FROM expert_info_base b
+         LEFT JOIN expert_info_major m ON b.id = m.ei_id
+         WHERE ${slotWhere}
+         ORDER BY RAND()
+         LIMIT ?`,
+        [lookupMajorName(slot.major) || '地质工程', ...slotParams, slotNum]
+      )
+
+      for (const d of slotDraws) {
+        excludeEiIds.push(String(d.id))
+        memberCandidates.push(d)
+      }
+    }
+
+    // 4. 组装沙盒模拟抽中名单 (Dry-Run, 纯内存沙盒模拟，绝不污染真实抽选记录表)
     const mockList = [
-      ...leaderCandidates.map((l, idx) => ({
+      ...leaderCandidates.slice(0, reqLeaderNum).map((l, idx) => ({
         index: idx + 1,
         id: String(l.id),
         eiName: l.ei_name || '-',
         eiPhone: l.phone || '-',
         phoneMask: l.phone ? l.phone.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2') : '-',
         entName: l.ent_name || '-',
-        majorName: l.major_name || leaderMajor || '-',
-        rankName: l.rank_name || '高级工程师',
+        majorName: l.major_name || lookupMajorName(leaderMajor) || '-',
+        rankName: l.rank_name || '正高级工程师',
         areaText: l.area_text || '-',
         role: '评审组长'
       })),
-      ...memberCandidates.map((m, idx) => ({
-        index: leaderCandidates.length + idx + 1,
+      ...memberCandidates.slice(0, totalMemberNeeded).map((m, idx) => ({
+        index: leaderCandidates.slice(0, reqLeaderNum).length + idx + 1,
         id: String(m.id),
         eiName: m.ei_name || '-',
         eiPhone: m.phone || '-',
@@ -1584,18 +1645,18 @@ router.post('/extractPreRule/extract', async (req, res) => {
       )
     }
 
-    const isSatisfied = leaderCandidates.length >= Number(leaderNum) && memberCandidates.length >= totalMemberNeeded
+    const isSatisfied = leaderCount >= reqLeaderNum && allMemberSlotsSatisfied && memberCandidates.length >= totalMemberNeeded
 
     res.json({
       code: 0,
       msg: isSatisfied ? '所有抽取条件数据满足抽取专家数' : '专家库可用数量不足以满足拟抽取数',
       data: {
         leaderAvailable: leaderCount,
-        leaderNeeded: leaderNum,
-        memberAvailable,
+        leaderNeeded: reqLeaderNum,
+        memberAvailable: totalMemberAvailable,
         memberNeeded: totalMemberNeeded,
-        totalEligible: leaderCount + memberAvailable,
-        totalNeeded: Number(leaderNum) + totalMemberNeeded,
+        totalEligible: leaderCount + totalMemberAvailable,
+        totalNeeded: reqLeaderNum + totalMemberNeeded,
         isSatisfied,
         mockList
       }

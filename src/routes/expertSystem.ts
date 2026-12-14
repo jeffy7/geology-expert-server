@@ -167,12 +167,12 @@ export const MAJOR_DICT_MAP: Record<string, { shortCode: string; fullCode: strin
 // 1. 获取项目列表 GET /etbApi/expert-system/expert-system-project/page
 router.get('/expert-system-project/page', async (req, res) => {
   try {
-    const { projectNo, projectName, extractState, current = '1', size = '10' } = req.query
+    const { projectNo, projectName, extractState, auditState, current = '1', size = '10' } = req.query
     const p = Math.max(1, parseInt(current as string, 10))
     const ps = Math.max(1, parseInt(size as string, 10))
     const offset = (p - 1) * ps
 
-    let whereClause = 'WHERE 1=1'
+    let whereClause = 'WHERE (del_flag IS NULL OR del_flag = 0)'
     const params: any[] = []
 
     if (projectNo) {
@@ -186,6 +186,10 @@ router.get('/expert-system-project/page', async (req, res) => {
     if (extractState !== undefined && extractState !== '') {
       whereClause += ' AND extract_state = ?'
       params.push(Number(extractState))
+    }
+    if (auditState !== undefined && auditState !== '') {
+      whereClause += ' AND EXISTS (SELECT 1 FROM extract_rule r WHERE r.project_id = project.id AND r.event_type = 1 AND (r.del_flag IS NULL OR r.del_flag = 0) AND r.audit_state = ?)'
+      params.push(Number(auditState))
     }
 
     const [countRows] = await pool.query<RowDataPacket[]>(
@@ -251,6 +255,104 @@ router.get('/expert-system-project/page', async (req, res) => {
   }
 })
 
+// 1.5 评标完成 GET /etbApi/expert-system/expert-system-project/bidEvaluationFinish?id=xxx
+router.get('/expert-system-project/bidEvaluationFinish', async (req, res) => {
+  try {
+    const id = String(req.query.id || '').trim()
+    if (!id) {
+      res.status(400).json(errorResponse('项目ID不能为空', 400))
+      return
+    }
+
+    const [projRows] = await pool.query<RowDataPacket[]>(
+      `SELECT id, project_name as projectName, bid_evaluation_time as bidEvaluationTime, complete_status as completeStatus
+       FROM project
+       WHERE CAST(id AS CHAR) = ? AND (del_flag IS NULL OR del_flag = 0)
+       LIMIT 1`,
+      [id]
+    )
+    if (projRows.length === 0) {
+      res.status(404).json(errorResponse('项目不存在', 404))
+      return
+    }
+    const project = projRows[0]
+
+    // 校验除预抽取外的所有抽取/补抽规则均已完成（对齐 ProjectServiceImpl.bidEvaluationFinish）
+    const [incompleteRules] = await pool.query<RowDataPacket[]>(
+      `SELECT id FROM extract_rule
+       WHERE CAST(project_id AS CHAR) = ?
+         AND event_type != 0
+         AND (extract_state IS NULL OR extract_state != 2)
+         AND (del_flag IS NULL OR del_flag = 0)
+       LIMIT 1`,
+      [id]
+    )
+    if (incompleteRules.length > 0) {
+      res.status(400).json(errorResponse('当前项目存在回避专家，且补抽专家未完成，不允许评标完成', 400))
+      return
+    }
+
+    const operator = resolveRequestUser(req)
+    await pool.query(
+      `UPDATE project
+       SET complete_status = 1, last_update_person_id = ?, last_update_person = ?, last_update_time = NOW()
+       WHERE CAST(id AS CHAR) = ?`,
+      [operator.id, operator.name, id]
+    )
+
+    // 同步更新评委评价记录状态为 2
+    await pool.query(
+      `UPDATE assess_record
+       SET evaluate_status = 2, last_update_person_id = ?, last_update_person = ?, last_update_time = NOW()
+       WHERE CAST(project_id AS CHAR) = ? AND (del_flag IS NULL OR del_flag = 0)`,
+      [operator.id, operator.name, id]
+    )
+
+    // 查询最终确认参评的专家，生成自评记录并解锁专家账号
+    const [confirmRows] = await pool.query<RowDataPacket[]>(
+      `SELECT DISTINCT CAST(ei_id AS CHAR) as eiId
+       FROM extract_rule_result
+       WHERE CAST(project_id AS CHAR) = ?
+         AND participate_state = 1
+         AND (avoidance_flag IS NULL OR avoidance_flag = 0)
+         AND (del_flag IS NULL OR del_flag = 0)
+         AND ei_id IS NOT NULL`,
+      [id]
+    )
+
+    const eiIds = confirmRows.map(r => String(r.eiId)).filter(Boolean)
+    for (let i = 0; i < eiIds.length; i++) {
+      const eiId = eiIds[i]
+      const [existsEval] = await pool.query<RowDataPacket[]>(
+        `SELECT id FROM expert_info_self_eval
+         WHERE CAST(ei_id AS CHAR) = ? AND CAST(project_id AS CHAR) = ? AND (del_flag IS NULL OR del_flag = 0)
+         LIMIT 1`,
+        [eiId, id]
+      )
+      if (existsEval.length === 0) {
+        const evalId = String(Date.now() + i) + Math.floor(1000 + Math.random() * 9000)
+        await pool.query(
+          `INSERT INTO expert_info_self_eval (id, ei_id, project_id, project_name, eval_bid_time, eval_state, insert_person_id, insert_person_name, insert_time, del_flag)
+           VALUES (?, ?, ?, ?, ?, 0, ?, ?, NOW(), 0)`,
+          [evalId, eiId, id, project.projectName || '', project.bidEvaluationTime || new Date(), operator.id, operator.name]
+        )
+      }
+    }
+
+    if (eiIds.length > 0) {
+      await pool.query(
+        `UPDATE expert_info_base SET if_lock = 0 WHERE CAST(id AS CHAR) IN (?)`,
+        [eiIds]
+      )
+    }
+
+    res.json(successResponse({ id, unlockedExperts: eiIds.length }, '操作成功!'))
+  } catch (error: any) {
+    console.error('评标完成操作失败:', error)
+    res.status(500).json(errorResponse(error.message || '评标完成操作异常'))
+  }
+})
+
 // 2. 获取项目详情 GET /etbApi/expert-system/expert-system-project/:id
 router.get('/expert-system-project/:id', async (req, res) => {
   try {
@@ -277,10 +379,11 @@ router.get('/expert-system-project/:id', async (req, res) => {
         review_category as reviewCategory,
         ext_info as extInfo
        FROM project 
-       WHERE CAST(id AS CHAR) = ? 
+       WHERE (del_flag IS NULL OR del_flag = 0)
+         AND (CAST(id AS CHAR) = ? 
           OR project_no = ?
           OR id = (SELECT project_id FROM extract_rule WHERE CAST(id AS CHAR) = ? LIMIT 1)
-          OR id = (SELECT project_id FROM extract_rule_apply_snapshot WHERE CAST(rule_id AS CHAR) = ? LIMIT 1)`,
+          OR id = (SELECT project_id FROM extract_rule_apply_snapshot WHERE CAST(rule_id AS CHAR) = ? LIMIT 1))`,
       [String(id), String(id), String(id), String(id)]
     )
 
@@ -435,18 +538,52 @@ router.get('/projectOperator/getByPid', async (req, res) => {
 
 // 2.1 获取项目操作记录已统一收敛至 extractRule.ts 真实查询 audit_record 表，移除冲突的 Mock 实现
 
-// 3. 新建或修改项目 POST /etbApi/expert-system/expert-system-project
-router.post('/expert-system-project', async (req, res) => {
+// 3. 新建或修改项目 POST / PUT /etbApi/expert-system/expert-system-project
+const handleSaveOrUpdateProject = async (req: any, res: any) => {
   try {
     const data = req.body || {}
     const projectName = String(data.projectName || '').trim()
-    if (!projectName) {
-      res.status(400).json(errorResponse('项目名称不能为空', 400))
+    const evaluationRoom = String(data.evaluationRoom || '').trim()
+    const bidEvaluationTime = String(data.bidEvaluationTime || '').trim()
+    const linkMan = String(data.linkMan || '').trim()
+    const linkPhone = String(data.linkPhone || '').trim()
+    const censor = String(data.censor || '').trim()
+    const acceptanceNo = String(data.acceptanceNo || '').trim()
+    const scale = String(data.scale || '').trim()
+    const masterMinerals = String(data.masterMinerals || '').trim()
+    const reviewCategory = String(data.reviewCategory || '').trim()
+
+    // 校验必填项（对齐 ProjectDTO @NotNull，注：fileIds 按待确认决策暂保持非必填）
+    const requiredChecks: Array<[string, string]> = [
+      [projectName, '项目名称不能为空'],
+      [bidEvaluationTime, '评标时间不能为空'],
+      [evaluationRoom, '评审地点不能为空'],
+      [censor, '审查形式不能为空'],
+      [acceptanceNo, '受理编号不能为空'],
+      [scale, '申报矿山建设规模不能为空'],
+      [masterMinerals, '主要矿种不能为空'],
+      [reviewCategory, '评审品目不能为空'],
+      [linkMan, '联系人不能为空'],
+      [linkPhone, '联系电话不能为空']
+    ]
+    for (const [val, msg] of requiredChecks) {
+      if (!val) {
+        res.status(400).json(errorResponse(msg, 400))
+        return
+      }
+    }
+    if (projectName.length > 50) {
+      res.status(400).json(errorResponse('项目名称输入字符不能超过50位', 400))
+      return
+    }
+    if (evaluationRoom.length > 50) {
+      res.status(400).json(errorResponse('评审地点输入字符不能超过50位', 400))
       return
     }
 
     const operator = resolveRequestUser(req)
     const now = new Date()
+    const insertYear = String(now.getFullYear())
     const projectNo = String(data.projectNo || Date.now()).trim()
     const extObj = {
       inputOrgName: data.inputOrgName || data.compileUnitName || '',
@@ -460,8 +597,26 @@ router.post('/expert-system-project', async (req, res) => {
 
     if (data.id) {
       const [existingRows] = await pool.query<RowDataPacket[]>(
-        `SELECT id, project_name as projectName, evaluation_room as evaluationRoom, extract_state as extractState, ext_info as extInfo
-         FROM project WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+        `SELECT
+          CAST(id AS CHAR) as id,
+          project_no as projectNo,
+          project_name as projectName,
+          DATE_FORMAT(bid_evaluation_time, '%Y-%m-%d %H:%i:%s') as bidEvaluationTime,
+          evaluation_room as evaluationRoom,
+          link_man as linkMan,
+          link_phone as linkPhone,
+          acceptance_no as acceptanceNo,
+          censor,
+          scale,
+          master_minerals as masterMinerals,
+          review_category as reviewCategory,
+          file_ids as fileIds,
+          complete_status as completeStatus,
+          extract_state as extractState,
+          ext_info as extInfo
+         FROM project
+         WHERE CAST(id AS CHAR) = ? AND (del_flag IS NULL OR del_flag = 0)
+         LIMIT 1`,
         [String(data.id)]
       )
       if (existingRows.length === 0) {
@@ -469,12 +624,16 @@ router.post('/expert-system-project', async (req, res) => {
         return
       }
       const existing = existingRows[0]
+      if (Number(existing.completeStatus) === 1) {
+        res.status(400).json(errorResponse('该项目已评标完成，不允许再修改', 400))
+        return
+      }
       if (Number(existing.extractState) === 1 || Number(existing.extractState) === 2) {
         res.status(400).json(errorResponse('项目已进入抽取流程，不可再修改项目基础信息', 400))
         return
       }
 
-      // 更新项目主表并记录操作日志
+      // 更新项目主表并记录完整操作日志（包含 before_change / after_change 及变更摘要）
       await pool.query<ResultSetHeader>(
         `UPDATE project SET 
           project_name = ?, 
@@ -496,16 +655,16 @@ router.post('/expert-system-project', async (req, res) => {
          WHERE CAST(id AS CHAR) = ?`,
         [
           projectName,
-          data.bidEvaluationTime || now,
-          data.bidOpenTime || data.bidEvaluationTime || now,
-          data.evaluationRoom || '',
-          data.linkMan || '',
-          data.linkPhone || '',
-          data.acceptanceNo || '',
-          data.censor || '',
-          data.scale || '',
-          data.masterMinerals || '',
-          data.reviewCategory || '',
+          bidEvaluationTime,
+          data.bidOpenTime || bidEvaluationTime,
+          evaluationRoom,
+          linkMan,
+          linkPhone,
+          acceptanceNo,
+          censor,
+          scale,
+          masterMinerals,
+          reviewCategory,
           data.fileIds || '',
           extJson,
           operator.id,
@@ -514,17 +673,67 @@ router.post('/expert-system-project', async (req, res) => {
         ]
       )
 
+      let oldExt: any = {}
+      try {
+        oldExt = existing.extInfo ? JSON.parse(existing.extInfo) : {}
+      } catch (e) {}
+
+      const afterSnapshot = {
+        id: String(data.id),
+        projectNo: existing.projectNo,
+        projectName,
+        bidEvaluationTime,
+        evaluationRoom,
+        linkMan,
+        linkPhone,
+        acceptanceNo,
+        censor,
+        scale,
+        masterMinerals,
+        reviewCategory,
+        fileIds: data.fileIds || '',
+        extInfo: extJson
+      }
+
+      const diffSpecs: Array<[string, any, any]> = [
+        ['项目名称', existing.projectName, projectName],
+        ['评审时间', existing.bidEvaluationTime, bidEvaluationTime],
+        ['评审地点', existing.evaluationRoom, evaluationRoom],
+        ['审查形式', existing.censor, censor],
+        ['受理编号', existing.acceptanceNo, acceptanceNo],
+        ['申报矿山建设规模', existing.scale, scale],
+        ['主要矿种', existing.masterMinerals, masterMinerals],
+        ['评审品目', existing.reviewCategory, reviewCategory],
+        ['联系人', existing.linkMan, linkMan],
+        ['联系电话', existing.linkPhone, linkPhone],
+        ['编制单位名称', oldExt.inputOrgName || oldExt.compileUnitName || '', extObj.inputOrgName],
+        ['矿石选冶实验单位', oldExt.experimentOrgName || '', extObj.experimentOrgName],
+        ['资料室', oldExt.docRoom || '', extObj.docRoom],
+        ['申请事由名称', oldExt.applyReasonName || '', extObj.applyReasonName]
+      ]
+      const diffParts = diffSpecs
+        .filter(([, oldVal, newVal]) => String(oldVal ?? '') !== String(newVal ?? ''))
+        .map(([label, oldVal, newVal]) => `${label}「${oldVal || '空'}」->「${newVal || '空'}」`)
+      const updateSummary = diffParts.length > 0 ? diffParts.join('；') : `修改项目：${projectName}`
+
       const opId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
-      const updateSummary = existing.projectName !== projectName
-        ? `修改项目名称「${existing.projectName}」->「${projectName}」`
-        : `修改项目：${projectName}`
       await pool.query(
-        `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, incident, content)
-         VALUES (?, ?, NOW(), ?, ?, 1, ?)`,
-        [opId, String(data.id), operator.id, operator.name, updateSummary]
+        `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, before_change, after_change, incident, content)
+         VALUES (?, ?, NOW(), ?, ?, ?, ?, 1, ?)`,
+        [opId, String(data.id), operator.id, operator.name, JSON.stringify(existing), JSON.stringify(afterSnapshot), updateSummary]
       )
 
       res.json(successResponse({ id: String(data.id) }, '操作成功!'))
+      return
+    }
+
+    // 新增前校验项目编号唯一性（对齐 ProjectServiceImpl.saveAndPublishEvent）
+    const [dupRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) as cnt FROM project WHERE project_no = ? AND (del_flag IS NULL OR del_flag = 0)`,
+      [projectNo]
+    )
+    if (Number(dupRows[0]?.cnt || 0) > 0) {
+      res.status(400).json(errorResponse('项目编号已存在，请您重新输入', 400))
       return
     }
 
@@ -532,23 +741,24 @@ router.post('/expert-system-project', async (req, res) => {
     const newId = String(Date.now()) + Math.floor(100000 + Math.random() * 900000)
     await pool.query<ResultSetHeader>(
       `INSERT INTO project 
-        (id, project_no, project_source, project_name, purchase_plan, bid_open_time, bid_evaluation_time, evaluation_room, link_man, link_phone, file_ids, complete_status, extract_state, censor, acceptance_no, scale, master_minerals, review_category, ext_info, insert_person_id, insert_person_name, insert_time)
-       VALUES (?, ?, 0, ?, '', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+        (id, project_no, project_source, project_name, purchase_plan, bid_open_time, bid_evaluation_time, evaluation_room, link_man, link_phone, file_ids, complete_status, extract_state, insert_year, censor, acceptance_no, scale, master_minerals, review_category, ext_info, insert_person_id, insert_person_name, insert_time, del_flag)
+       VALUES (?, ?, 0, ?, '', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), 0)`,
       [
         newId,
         projectNo,
         projectName,
-        data.bidOpenTime || data.bidEvaluationTime || now,
-        data.bidEvaluationTime || now,
-        data.evaluationRoom || '',
-        data.linkMan || '',
-        data.linkPhone || '',
+        data.bidOpenTime || bidEvaluationTime,
+        bidEvaluationTime,
+        evaluationRoom,
+        linkMan,
+        linkPhone,
         data.fileIds || '',
-        data.censor || '',
-        data.acceptanceNo || '',
-        data.scale || '',
-        data.masterMinerals || '',
-        data.reviewCategory || '',
+        insertYear,
+        censor,
+        acceptanceNo,
+        scale,
+        masterMinerals,
+        reviewCategory,
         extJson,
         operator.id,
         operator.name
@@ -592,6 +802,32 @@ router.post('/expert-system-project', async (req, res) => {
   } catch (error: any) {
     console.error('保存项目失败:', error)
     res.status(500).json(errorResponse(error.message || '保存项目异常'))
+  }
+}
+
+router.post('/expert-system-project', handleSaveOrUpdateProject)
+router.put('/expert-system-project', handleSaveOrUpdateProject)
+
+// 3.5 批量逻辑删除项目 DELETE /etbApi/expert-system/expert-system-project
+router.delete('/expert-system-project', async (req, res) => {
+  try {
+    const rawIds = Array.isArray(req.body) ? req.body : (Array.isArray(req.body?.ids) ? req.body.ids : [])
+    const ids = rawIds.map((item: any) => String(item)).filter(Boolean)
+    if (ids.length === 0) {
+      res.status(400).json(errorResponse('请选择要删除的项目', 400))
+      return
+    }
+    const operator = resolveRequestUser(req)
+    await pool.query(
+      `UPDATE project
+       SET del_flag = 1, last_update_person_id = ?, last_update_person = ?, last_update_time = NOW()
+       WHERE CAST(id AS CHAR) IN (?)`,
+      [operator.id, operator.name, ids]
+    )
+    res.json(successResponse({ deletedCount: ids.length }, '操作成功!'))
+  } catch (error: any) {
+    console.error('删除项目失败:', error)
+    res.status(500).json(errorResponse(error.message || '删除项目异常'))
   }
 })
 

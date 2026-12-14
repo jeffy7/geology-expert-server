@@ -222,6 +222,7 @@ router.get('/extractRule/getRuleInfo', async (req, res) => {
           : snapshots[0].rule_snapshot
 
         const avoidUnitsVal = snap.avoidUnits || snap.avoidCompanies || []
+        const normalizedMethod = snap.extractMethod === 'optimal' ? 'preferred' : (snap.extractMethod || 'random')
         return res.json(successResponse({
           projectId: rule.projectId,
           ruleId: rule.id,
@@ -229,7 +230,9 @@ router.get('/extractRule/getRuleInfo', async (req, res) => {
           projectNo: rule.project_no,
           auditState: rule.audit_state,
           extractState: rule.extract_state,
+          hasSavedRule: true,
           ...snap,
+          extractMethod: normalizedMethod,
           avoidUnits: avoidUnitsVal,
           avoidCompanies: avoidUnitsVal
         }))
@@ -281,15 +284,18 @@ router.get('/extractRule/getRuleInfo', async (req, res) => {
       projectNo: rule.project_no,
       auditState: rule.audit_state,
       extractState: rule.extract_state,
-      totalExpertNum: totalExpertNum || 5,
+      hasSavedRule: conditions.length > 0,
+      totalExpertNum: totalExpertNum || (conditions.length > 0 ? 5 : undefined),
       extractMethod: extractMethod === 1 ? 'random' : extractMethod === 2 ? 'preferred' : 'manual',
       leaderMajor: leaderRule?.leaderMajor || '',
-      leaderArea: leaderRule?.leaderArea || [],
-      leaderNum: leaderRule?.leaderNum || 1,
+      leaderArea: leaderRule?.leaderArea || '',
+      leaderNum: leaderRule?.leaderNum,
+      availableLeaderCount: leaderRule?.availableCount ?? '',
       memberMajors: memberRules,
-      avoidDays: 30,
-      maxExtractCount: 3,
+      avoidDays: conditions.length > 0 ? 30 : '',
+      maxExtractCount: conditions.length > 0 ? 3 : '',
       avoidUnits: [],
+      avoidExpertIds: [],
       avoidExperts: []
     }))
   } catch (error: any) {
@@ -323,6 +329,38 @@ router.get('/extractRule/getPreRuleInfoByPid', async (req, res) => {
   }
 })
 
+// 辅助函数：校验抽取规则当前状态是否允许编辑/暂存/送审（对齐 RuleManagerImpl.updateRule）
+const assertRuleEditable = async (effectiveRuleId: string): Promise<string | null> => {
+  const [existingRules] = await pool.query<RowDataPacket[]>(
+    `SELECT audit_state as auditState, extract_state as extractState FROM extract_rule WHERE id = ? LIMIT 1`,
+    [effectiveRuleId]
+  )
+  if (existingRules.length > 0) {
+    const cur = existingRules[0]
+    if (Number(cur.extractState) === 1 || Number(cur.extractState) === 2) {
+      return '修改失败,当前抽取状态不允许修改!'
+    }
+    if (Number(cur.auditState) === 0) {
+      return '当前申请正在审核中，请勿重复提交!'
+    }
+    if (Number(cur.auditState) === 1) {
+      return '当前申请已审核通过，不可修改!'
+    }
+  }
+  return null
+}
+
+// 辅助函数：统一归一化抽取方式枚举（兼容 preferred 与历史 optimal）
+const normalizeExtractMethod = (raw: any): { method: 'random' | 'preferred' | 'manual'; code: number } => {
+  if (raw === 'preferred' || raw === 'optimal' || Number(raw) === 2 || Number(raw) === 12) {
+    return { method: 'preferred', code: 2 }
+  }
+  if (raw === 'manual' || Number(raw) === 3 || Number(raw) === 11) {
+    return { method: 'manual', code: 3 }
+  }
+  return { method: 'random', code: 1 }
+}
+
 // ==========================================
 // 4. 抽取申请暂存草稿 POST /extractRule/save
 // ==========================================
@@ -331,19 +369,20 @@ router.post('/extractRule/save', requireRoles('lxr', 'IdentityRole_33'), async (
     const {
       projectId,
       ruleId,
-      totalExpertNum = 5,
-      extractMethod = 'random',
+      totalExpertNum,
+      extractMethod: rawExtractMethod = 'random',
       leaderMajor = '',
-      leaderArea = [],
-      leaderNum = 1,
+      leaderArea = '',
+      availableLeaderCount = 0,
+      leaderNum,
       crewNum,
       memberMajors = [],
-      avoidDays = 30,
-      maxExtractCount = 3,
+      avoidDays = '',
+      maxExtractCount = '',
       avoidUnits = [],
       avoidExpertIds = [],
       avoidExperts = [],
-      manualLeader,
+      manualLeader = '',
       manualExperts = [],
       manualReason = ''
     } = req.body
@@ -353,6 +392,14 @@ router.post('/extractRule/save', requireRoles('lxr', 'IdentityRole_33'), async (
     }
 
     const effectiveRuleId = String(ruleId || Date.now())
+
+    // 状态机保护：已进入抽取 / 待审核中 / 已审核通过，均禁止覆盖为草稿
+    const stateErr = await assertRuleEditable(effectiveRuleId)
+    if (stateErr) {
+      return res.status(400).json(errorResponse(stateErr, 400))
+    }
+
+    const { method: extractMethod, code: methodCode } = normalizeExtractMethod(rawExtractMethod)
 
     // 1. 确保 extract_rule 存在，更新为草稿状态 audit_state = -1 (未提交)
     await pool.query(
@@ -365,68 +412,96 @@ router.post('/extractRule/save', requireRoles('lxr', 'IdentityRole_33'), async (
     // 2. 清理旧条件并保存当前表单至 extract_rule_condition
     await pool.query(`DELETE FROM extract_rule_condition WHERE rule_id = ?`, [effectiveRuleId])
 
-    const methodCode = extractMethod === 'preferred' ? 2 : extractMethod === 'manual' ? 3 : 1
+    const safeTotal = Number(totalExpertNum) || 0
+    const safeLeaderNum = Number(leaderNum) || 0
+    const safeLeaderSatisfy = Number(availableLeaderCount) || 0
 
-    // 组长条件
-    if (leaderMajor || Number(leaderNum) > 0) {
-      await pool.query(
-        `INSERT INTO extract_rule_condition (
-          id, rule_id, group_id, condition_key, extract_person_total_num, extract_method,
-          extract_major_names, extract_area_names, extract_num, satisfy_num, condition_json, sort, insert_time
-        ) VALUES (?, ?, '1', 'leader', ?, ?, ?, ?, ?, ?, ?, 1, NOW())`,
-        [
-          Date.now(),
-          effectiveRuleId,
-          totalExpertNum,
-          methodCode,
-          leaderMajor,
-          Array.isArray(leaderArea) ? leaderArea.join(',') : String(leaderArea),
-          leaderNum,
-          10,
-          JSON.stringify({ leaderMajor, leaderArea, leaderNum }),
-        ]
-      )
-    }
-
-    // 组员条件
-    if (Array.isArray(memberMajors)) {
-      let sort = 2
-      for (const m of memberMajors) {
+    if (extractMethod === 'manual') {
+      if (manualLeader) {
         await pool.query(
           `INSERT INTO extract_rule_condition (
             id, rule_id, group_id, condition_key, extract_person_total_num, extract_method,
             extract_major_names, extract_area_names, extract_num, satisfy_num, condition_json, sort, insert_time
-          ) VALUES (?, ?, '2', ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+          ) VALUES (?, ?, '1', 'leader', ?, ?, '', '', 1, 1, ?, 1, NOW())`,
+          [Date.now(), effectiveRuleId, safeTotal, methodCode, JSON.stringify({ manualLeader, manualReason })]
+        )
+      }
+      if (Array.isArray(manualExperts) && manualExperts.length > 0) {
+        await pool.query(
+          `INSERT INTO extract_rule_condition (
+            id, rule_id, group_id, condition_key, extract_person_total_num, extract_method,
+            extract_major_names, extract_area_names, extract_num, satisfy_num, condition_json, sort, insert_time
+          ) VALUES (?, ?, '2', 'member_2', ?, ?, '', '', ?, ?, ?, 2, NOW())`,
+          [Date.now() + 2, effectiveRuleId, safeTotal, methodCode, manualExperts.length, manualExperts.length, JSON.stringify({ manualExperts, manualReason })]
+        )
+      }
+    } else {
+      // 组长条件
+      if (leaderMajor || safeLeaderNum > 0) {
+        await pool.query(
+          `INSERT INTO extract_rule_condition (
+            id, rule_id, group_id, condition_key, extract_person_total_num, extract_method,
+            extract_major_names, extract_area_names, extract_num, satisfy_num, condition_json, sort, insert_time
+          ) VALUES (?, ?, '1', 'leader', ?, ?, ?, ?, ?, ?, ?, 1, NOW())`,
           [
-            Date.now() + sort,
+            Date.now(),
             effectiveRuleId,
-            `member_${sort}`,
-            totalExpertNum,
+            safeTotal,
             methodCode,
-            m.major || '',
-            Array.isArray(m.areas) ? m.areas.join(',') : String(m.areas || ''),
-            m.num || 1,
-            10,
-            JSON.stringify(m),
-            sort
+            leaderMajor,
+            Array.isArray(leaderArea) ? leaderArea.join(',') : String(leaderArea || ''),
+            safeLeaderNum,
+            safeLeaderSatisfy,
+            JSON.stringify({ leaderMajor, leaderArea, leaderNum: safeLeaderNum, availableLeaderCount: safeLeaderSatisfy }),
           ]
         )
-        sort++
+      }
+
+      // 组员条件
+      if (Array.isArray(memberMajors)) {
+        let sort = 2
+        for (const m of memberMajors) {
+          if (!m.major && !m.num) continue
+          const mSatisfy = Number(m.availableCount) || 0
+          await pool.query(
+            `INSERT INTO extract_rule_condition (
+              id, rule_id, group_id, condition_key, extract_person_total_num, extract_method,
+              extract_major_names, extract_area_names, extract_num, satisfy_num, condition_json, sort, insert_time
+            ) VALUES (?, ?, '2', ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+            [
+              Date.now() + sort,
+              effectiveRuleId,
+              `member_${sort}`,
+              safeTotal,
+              methodCode,
+              m.major || '',
+              Array.isArray(m.areas) ? m.areas.join(',') : String(m.areas || ''),
+              Number(m.num) || 0,
+              mSatisfy,
+              JSON.stringify(m),
+              sort
+            ]
+          )
+          sort++
+        }
       }
     }
 
-    // 3. 构造草稿快照存入 extract_rule_snapshot 表
-    let memberNum = 1
-    if (Array.isArray(memberMajors) && memberMajors.length > 0) {
+    // 3. 构造草稿快照存入 extract_rule_snapshot 表（草稿态原地更新，避免无限堆叠脏行）
+    let memberNum = 0
+    if (extractMethod === 'manual') {
+      memberNum = Array.isArray(manualExperts) ? manualExperts.length : 0
+    } else if (Array.isArray(memberMajors) && memberMajors.length > 0) {
       memberNum = memberMajors.reduce((sum: number, m: any) => sum + Number(m.num || 0), 0)
     } else if (crewNum !== undefined && crewNum !== null) {
       memberNum = Number(crewNum)
-    } else if (totalExpertNum !== undefined) {
-      memberNum = Math.max(0, Number(totalExpertNum) - Number(leaderNum || 0))
+    } else if (safeTotal > 0) {
+      memberNum = Math.max(0, safeTotal - safeLeaderNum)
     }
-    const finalAvoidDays = avoidDays !== undefined && avoidDays !== '' ? avoidDays : 2
-    const finalMaxExtract = maxExtractCount !== undefined && maxExtractCount !== '' ? maxExtractCount : 2
-    const conditionText = `${finalAvoidDays} 天内被抽中且同意参与的专家不再被抽中；1 个月内被抽中且同意参与超过 ${finalMaxExtract} 次的专家不能被抽中`
+    const conditionText =
+      avoidDays !== '' && avoidDays !== undefined && maxExtractCount !== '' && maxExtractCount !== undefined
+        ? `${avoidDays} 天内被抽中且同意参与的专家不再被抽中；1 个月内被抽中且同意参与超过 ${maxExtractCount} 次的专家不能被抽中`
+        : ''
 
     const snapshotData = {
       projectId,
@@ -436,11 +511,12 @@ router.post('/extractRule/save', requireRoles('lxr', 'IdentityRole_33'), async (
       extractMethod,
       leaderMajor,
       leaderArea,
+      availableLeaderCount,
       leaderNum,
       memberNum,
       memberMajors,
-      avoidDays: finalAvoidDays,
-      maxExtractCount: finalMaxExtract,
+      avoidDays,
+      maxExtractCount,
       conditionText,
       avoidUnits,
       avoidCompanies: avoidUnits,
@@ -452,12 +528,23 @@ router.post('/extractRule/save', requireRoles('lxr', 'IdentityRole_33'), async (
       updateTime: new Date().toISOString()
     }
 
-    await pool.query(
-      `INSERT INTO extract_rule_snapshot (project_id, rule_id, event_type, num, rule_snapshot, audit_state, create_time)
-       VALUES (?, ?, 1, '1', ?, -1, NOW())
-       ON DUPLICATE KEY UPDATE rule_snapshot = ?, audit_state = -1`,
-      [projectId, effectiveRuleId, JSON.stringify(snapshotData), JSON.stringify(snapshotData)]
+    const [latestSnaps] = await pool.query<RowDataPacket[]>(
+      `SELECT id, audit_state as auditState, num FROM extract_rule_snapshot WHERE rule_id = ? ORDER BY id DESC LIMIT 1`,
+      [effectiveRuleId]
     )
+    if (latestSnaps.length > 0 && Number(latestSnaps[0].auditState) === -1) {
+      await pool.query(
+        `UPDATE extract_rule_snapshot SET rule_snapshot = ?, create_time = NOW() WHERE id = ?`,
+        [JSON.stringify(snapshotData), latestSnaps[0].id]
+      )
+    } else {
+      const nextNum = latestSnaps.length > 0 ? Number(latestSnaps[0].num || 0) + 1 : 1
+      await pool.query(
+        `INSERT INTO extract_rule_snapshot (project_id, rule_id, event_type, num, rule_snapshot, audit_state, create_time)
+         VALUES (?, ?, 1, ?, ?, -1, NOW())`,
+        [projectId, effectiveRuleId, String(nextNum), JSON.stringify(snapshotData)]
+      )
+    }
 
     res.json(successResponse({
       ruleId: effectiveRuleId,
@@ -475,7 +562,7 @@ router.post('/extractRule/save', requireRoles('lxr', 'IdentityRole_33'), async (
 // ==========================================
 router.put('/extractRule', async (req, res) => {
   const auditState = req.body.auditState
-  if (auditState === 1 || auditState === '1') {
+  if (auditState === 0 || auditState === '0' || auditState === 1 || auditState === '1') {
     return (router as any).handle({ ...req, method: 'POST', url: '/extractRule/submitAudit' } as any, res, () => {})
   }
   return (router as any).handle({ ...req, method: 'POST', url: '/extractRule/save' } as any, res, () => {})
@@ -489,15 +576,16 @@ router.post('/extractRule/submitAudit', requireRoles('lxr', 'IdentityRole_33'), 
     const {
       projectId,
       ruleId,
-      totalExpertNum = 5,
-      extractMethod = 'random',
+      totalExpertNum,
+      extractMethod: rawExtractMethod = 'random',
       leaderMajor,
       leaderArea,
+      availableLeaderCount = 0,
       leaderNum = 1,
       crewNum,
       memberMajors = [],
-      avoidDays = 30,
-      maxExtractCount = 3,
+      avoidDays,
+      maxExtractCount,
       avoidUnits = [],
       avoidExpertIds = [],
       avoidExperts = [],
@@ -507,13 +595,39 @@ router.post('/extractRule/submitAudit', requireRoles('lxr', 'IdentityRole_33'), 
     } = req.body
 
     if (!projectId) {
-      return res.status(400).json(errorResponse('必须提供项目ID (projectId)'))
+      return res.status(400).json(errorResponse('必须提供项目ID (projectId)', 400))
+    }
+    if (!totalExpertNum || Number(totalExpertNum) <= 0) {
+      return res.status(400).json(errorResponse('抽取专家总人数不能为空！', 400))
     }
 
     const effectiveRuleId = String(ruleId || Date.now())
 
-    // 1. 校验组长组员人数平衡
-    if (extractMethod !== 'manual') {
+    // 0. 状态机保护（对齐 RuleManagerImpl.updateRule）
+    const stateErr = await assertRuleEditable(effectiveRuleId)
+    if (stateErr) {
+      return res.status(400).json(errorResponse(stateErr, 400))
+    }
+
+    const { method: extractMethod, code: methodCode } = normalizeExtractMethod(rawExtractMethod)
+    const operator = resolveRequestUser(req)
+
+    // 1. 按抽取方式做严格校验
+    if (extractMethod === 'manual') {
+      if (!manualLeader) {
+        return res.status(400).json(errorResponse('请选择手动指定的评审组长！', 400))
+      }
+      const uniqueMembers = Array.from(new Set((Array.isArray(manualExperts) ? manualExperts : []).map(String).filter(Boolean)))
+      if (uniqueMembers.includes(String(manualLeader))) {
+        return res.status(400).json(errorResponse('手动指定的评审组长与评审专家不能为同一人！', 400))
+      }
+      if (Number(totalExpertNum) > 1 && uniqueMembers.length === 0) {
+        return res.status(400).json(errorResponse('请选择手动指定的评审专家！', 400))
+      }
+      if (1 + uniqueMembers.length !== Number(totalExpertNum)) {
+        return res.status(400).json(errorResponse(`手动指定的组长(1人)与组员(${uniqueMembers.length}人)之和必须等于总抽取人数(${totalExpertNum})`, 400))
+      }
+    } else {
       let memberSum = 0
       if (Array.isArray(memberMajors) && memberMajors.length > 0) {
         for (const m of memberMajors) {
@@ -530,7 +644,7 @@ router.post('/extractRule/submitAudit', requireRoles('lxr', 'IdentityRole_33'), 
       }
       const totalCalc = Number(leaderNum) + memberSum
       if (totalCalc !== Number(totalExpertNum)) {
-        return res.status(400).json(errorResponse(`组长数(${leaderNum})与组员数(${memberSum})之和必须等于总抽取人数(${totalExpertNum})`))
+        return res.status(400).json(errorResponse(`组长数(${leaderNum})与组员数(${memberSum})之和必须等于总抽取人数(${totalExpertNum})`, 400))
       }
     }
 
@@ -543,62 +657,85 @@ router.post('/extractRule/submitAudit', requireRoles('lxr', 'IdentityRole_33'), 
     )
 
     // 3. 落库条件表
-    const methodCode = extractMethod === 'preferred' ? 2 : extractMethod === 'manual' ? 3 : 1
     await pool.query(`DELETE FROM extract_rule_condition WHERE rule_id = ?`, [effectiveRuleId])
+    const safeLeaderSatisfy = Number(availableLeaderCount) || 0
 
-    if (leaderMajor || Number(leaderNum) > 0) {
+    if (extractMethod === 'manual') {
+      const uniqueMembers = Array.from(new Set((Array.isArray(manualExperts) ? manualExperts : []).map(String).filter(Boolean)))
       await pool.query(
         `INSERT INTO extract_rule_condition (
           id, rule_id, group_id, condition_key, extract_person_total_num, extract_method,
           extract_major_names, extract_area_names, extract_num, satisfy_num, condition_json, sort, insert_time
-        ) VALUES (?, ?, '1', 'leader', ?, ?, ?, ?, ?, ?, ?, 1, NOW())`,
-        [
-          Date.now(),
-          effectiveRuleId,
-          totalExpertNum,
-          methodCode,
-          leaderMajor || '',
-          Array.isArray(leaderArea) ? leaderArea.join(',') : String(leaderArea || ''),
-          leaderNum,
-          10,
-          JSON.stringify({ leaderMajor, leaderArea, leaderNum })
-        ]
+        ) VALUES (?, ?, '1', 'leader', ?, ?, '', '', 1, 1, ?, 1, NOW())`,
+        [Date.now(), effectiveRuleId, Number(totalExpertNum), methodCode, JSON.stringify({ manualLeader, manualReason })]
       )
-    }
-
-    if (Array.isArray(memberMajors)) {
-      let sort = 2
-      for (const m of memberMajors) {
+      if (uniqueMembers.length > 0) {
         await pool.query(
           `INSERT INTO extract_rule_condition (
             id, rule_id, group_id, condition_key, extract_person_total_num, extract_method,
             extract_major_names, extract_area_names, extract_num, satisfy_num, condition_json, sort, insert_time
-          ) VALUES (?, ?, '2', ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+          ) VALUES (?, ?, '2', 'member_2', ?, ?, '', '', ?, ?, ?, 2, NOW())`,
+          [Date.now() + 2, effectiveRuleId, Number(totalExpertNum), methodCode, uniqueMembers.length, uniqueMembers.length, JSON.stringify({ manualExperts: uniqueMembers, manualReason })]
+        )
+      }
+    } else {
+      if (leaderMajor || Number(leaderNum) > 0) {
+        await pool.query(
+          `INSERT INTO extract_rule_condition (
+            id, rule_id, group_id, condition_key, extract_person_total_num, extract_method,
+            extract_major_names, extract_area_names, extract_num, satisfy_num, condition_json, sort, insert_time
+          ) VALUES (?, ?, '1', 'leader', ?, ?, ?, ?, ?, ?, ?, 1, NOW())`,
           [
-            Date.now() + sort,
+            Date.now(),
             effectiveRuleId,
-            `member_${sort}`,
-            totalExpertNum,
+            Number(totalExpertNum),
             methodCode,
-            m.major || '',
-            Array.isArray(m.areas) ? m.areas.join(',') : String(m.areas || ''),
-            m.num || 1,
-            10,
-            JSON.stringify(m),
-            sort
+            leaderMajor || '',
+            Array.isArray(leaderArea) ? leaderArea.join(',') : String(leaderArea || ''),
+            Number(leaderNum) || 0,
+            safeLeaderSatisfy,
+            JSON.stringify({ leaderMajor, leaderArea, leaderNum, availableLeaderCount: safeLeaderSatisfy })
           ]
         )
-        sort++
+      }
+
+      if (Array.isArray(memberMajors)) {
+        let sort = 2
+        for (const m of memberMajors) {
+          const mSatisfy = Number(m.availableCount) || 0
+          await pool.query(
+            `INSERT INTO extract_rule_condition (
+              id, rule_id, group_id, condition_key, extract_person_total_num, extract_method,
+              extract_major_names, extract_area_names, extract_num, satisfy_num, condition_json, sort, insert_time
+            ) VALUES (?, ?, '2', ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+            [
+              Date.now() + sort,
+              effectiveRuleId,
+              `member_${sort}`,
+              Number(totalExpertNum),
+              methodCode,
+              m.major || '',
+              Array.isArray(m.areas) ? m.areas.join(',') : String(m.areas || ''),
+              Number(m.num) || 1,
+              mSatisfy,
+              JSON.stringify(m),
+              sort
+            ]
+          )
+          sort++
+        }
       }
     }
 
-    // 4. 组装送审快照写入 extract_rule_snapshot
-    let memberNum = 1
-    if (Array.isArray(memberMajors) && memberMajors.length > 0) {
+    // 4. 组装送审快照写入 extract_rule_snapshot（按轮次递增 num，草稿原地转正）
+    let memberNum = 0
+    if (extractMethod === 'manual') {
+      memberNum = Array.isArray(manualExperts) ? manualExperts.length : 0
+    } else if (Array.isArray(memberMajors) && memberMajors.length > 0) {
       memberNum = memberMajors.reduce((sum: number, m: any) => sum + Number(m.num || 0), 0)
     } else if (crewNum !== undefined && crewNum !== null) {
       memberNum = Number(crewNum)
-    } else if (totalExpertNum !== undefined) {
+    } else {
       memberNum = Math.max(0, Number(totalExpertNum) - Number(leaderNum || 0))
     }
     const finalAvoidDays = avoidDays !== undefined && avoidDays !== '' ? avoidDays : 2
@@ -609,11 +746,12 @@ router.post('/extractRule/submitAudit', requireRoles('lxr', 'IdentityRole_33'), 
       projectId,
       ruleId: effectiveRuleId,
       status: 'submitted',
-      totalExpertNum,
+      totalExpertNum: Number(totalExpertNum),
       extractMethod,
       leaderMajor,
       leaderArea,
-      leaderNum,
+      availableLeaderCount: safeLeaderSatisfy,
+      leaderNum: extractMethod === 'manual' ? 1 : Number(leaderNum),
       memberNum,
       memberMajors,
       avoidDays: finalAvoidDays,
@@ -629,25 +767,39 @@ router.post('/extractRule/submitAudit', requireRoles('lxr', 'IdentityRole_33'), 
       submitTime: new Date().toISOString()
     }
 
-    await pool.query(
-      `INSERT INTO extract_rule_snapshot (project_id, rule_id, event_type, num, rule_snapshot, audit_state, create_time)
-       VALUES (?, ?, 1, '1', ?, 0, NOW())
-       ON DUPLICATE KEY UPDATE rule_snapshot = ?, audit_state = 0`,
-      [projectId, effectiveRuleId, JSON.stringify(ruleSnapshot), JSON.stringify(ruleSnapshot)]
+    const [latestSnaps] = await pool.query<RowDataPacket[]>(
+      `SELECT id, audit_state as auditState, num FROM extract_rule_snapshot WHERE rule_id = ? ORDER BY id DESC LIMIT 1`,
+      [effectiveRuleId]
     )
+    let applyNum = 1
+    if (latestSnaps.length > 0 && Number(latestSnaps[0].auditState) === -1) {
+      applyNum = Math.max(1, Number(latestSnaps[0].num || 1))
+      await pool.query(
+        `UPDATE extract_rule_snapshot SET rule_snapshot = ?, audit_state = 0, create_time = NOW() WHERE id = ?`,
+        [JSON.stringify(ruleSnapshot), latestSnaps[0].id]
+      )
+    } else {
+      applyNum = latestSnaps.length > 0 ? Number(latestSnaps[0].num || 0) + 1 : 1
+      await pool.query(
+        `INSERT INTO extract_rule_snapshot (project_id, rule_id, event_type, num, rule_snapshot, audit_state, create_time)
+         VALUES (?, ?, 1, ?, ?, 0, NOW())`,
+        [projectId, effectiveRuleId, String(applyNum), JSON.stringify(ruleSnapshot)]
+      )
+    }
 
-    // 5. 插入 audit_record 审批流水记录
+    // 5. 插入 audit_record 审批流水记录（真实轮次与操作人）
     const auditRecId = Date.now().toString()
     await pool.query(
       `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_comment, audit_user_name, audit_time)
-       VALUES (?, ?, '第1次抽取申请', NULL, '已提交抽取申请，等待审查科科长审批', '立项人', NOW())`,
-      [auditRecId, effectiveRuleId]
+       VALUES (?, ?, ?, NULL, '已提交抽取申请，等待审查科科长审批', ?, NOW())`,
+      [auditRecId, effectiveRuleId, `第${applyNum}次抽取申请`, operator.name || '立项人']
     )
 
     res.json(successResponse({
       ruleId: effectiveRuleId,
       projectId,
-      auditState: 0
+      auditState: 0,
+      applyNum
     }, '抽取申请已成功送审审查科！'))
   } catch (error: any) {
     console.error('提交送审失败:', error)
@@ -2242,6 +2394,7 @@ router.get('/extractRuleAudit/getInfo', async (req, res) => {
       const methodMap: Record<string, string> = {
         random: '随机抽取',
         preferred: '择优抽取',
+        optimal: '择优抽取',
         manual: '手动指定'
       }
 

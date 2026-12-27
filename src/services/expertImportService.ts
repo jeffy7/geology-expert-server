@@ -381,7 +381,7 @@ export interface ExpertImportResult {
   dryRun: boolean
   atomic: boolean
   durationMs: number
-  failList: Array<{ rowNum: number; errors: string[] }>
+  failList: Array<{ row: number; rowNum: number; name: string; errors: string[] }>
 }
 
 interface PreparedExpertRow {
@@ -467,7 +467,7 @@ export async function executeExpertBatchImport(
   // 3. 逐行严格校验（零静默兜底；批内手机号/身份证查重仅在合法行集合中进行，避免失败行误伤合法行）
   const validSeenPhones = new Set<string>()
   const validSeenIdNumbers = new Set<string>()
-  const failList: Array<{ rowNum: number; errors: string[] }> = []
+  const failList: Array<{ row: number; rowNum: number; name: string; errors: string[] }> = []
   const validRows: PreparedExpertRow[] = []
 
   for (const rowItem of rowsToProcess) {
@@ -599,7 +599,7 @@ export async function executeExpertBatchImport(
 
     // 若单行或库内校验已失败，直接计入 failList，不污染批内查重集合
     if (rowErrors.length > 0) {
-      failList.push({ rowNum, errors: rowErrors })
+      failList.push({ row: rowNum, rowNum, name: eiName, errors: rowErrors })
       continue
     }
 
@@ -612,7 +612,7 @@ export async function executeExpertBatchImport(
       dupErrors.push(`身份证号【${idCheck.normalized}】在本次导入批次内重复`)
     }
     if (dupErrors.length > 0) {
-      failList.push({ rowNum, errors: dupErrors })
+      failList.push({ row: rowNum, rowNum, name: eiName, errors: dupErrors })
       continue
     }
 
@@ -644,12 +644,12 @@ export async function executeExpertBatchImport(
   const failCount = failList.length
   const validCount = validRows.length
 
-  // dryRun 或 atomic=true 且存在错误时，不落库
+  // dryRun 或 atomic=true 且存在错误时，不落库（dryRun 时 successCount 返回预检通过数供前端展示）
   if (options.dryRun || (options.atomic && failCount > 0) || validCount === 0) {
     return {
       totalCount,
       validCount,
-      successCount: 0,
+      successCount: options.dryRun ? validCount : 0,
       failCount,
       dryRun: options.dryRun,
       atomic: options.atomic,

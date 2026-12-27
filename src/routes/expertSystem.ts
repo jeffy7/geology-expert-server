@@ -972,12 +972,12 @@ router.post('/file/upload', upload.single('file'), async (req, res) => {
 // 6. 专家库信息管理分页 GET /etbApi/expert-system/expertInfoBase/managerPage
 router.get('/expertInfoBase/managerPage', async (req, res) => {
   try {
-    const { name, idNumber, phone, entName, current = '1', size = '10' } = req.query
+    const { name, idNumber, phone, entName, majorCode, ifStop, current = '1', size = '10' } = req.query
     const p = Math.max(1, parseInt(current as string, 10))
     const ps = Math.max(1, parseInt(size as string, 10))
     const offset = (p - 1) * ps
 
-    let whereClause = 'WHERE 1=1'
+    let whereClause = 'WHERE (del_flag = 0 OR del_flag IS NULL)'
     const params: any[] = []
 
     if (name) {
@@ -995,6 +995,24 @@ router.get('/expertInfoBase/managerPage', async (req, res) => {
     if (entName) {
       whereClause += ' AND ent_name LIKE ?'
       params.push(`%${entName}%`)
+    }
+    if (ifStop !== undefined && ifStop !== '' && ifStop !== null) {
+      whereClause += ' AND IFNULL(if_stop, 0) = ?'
+      params.push(Number(ifStop))
+    }
+    if (majorCode !== undefined && String(majorCode).trim() !== '') {
+      const rawMajor = String(majorCode).trim()
+      const majorLookup = await getMajorLookup({ onlyEnabled: false })
+      const hit = majorLookup.get(rawMajor)
+      const fullCode = hit?.fullCode || rawMajor
+      const shortCode = hit?.shortCode || (rawMajor.includes('-') ? rawMajor.split('-').pop()! : rawMajor)
+      const majorName = hit?.name || rawMajor
+      whereClause += ` AND EXISTS (
+        SELECT 1 FROM expert_info_major m
+        WHERE m.ei_id = expert_info_base.id
+          AND (m.major_code = ? OR m.major_code = ? OR m.major_code = ? OR m.major_name = ?)
+      )`
+      params.push(rawMajor, fullCode, shortCode, majorName)
     }
 
     const [countRows] = await pool.query<RowDataPacket[]>(
@@ -1017,7 +1035,7 @@ router.get('/expertInfoBase/managerPage', async (req, res) => {
         IFNULL(assess_score, 0) as assessScore,
         '2024-08' as version,
         '0' as reviewedNumber,
-        2 as leader
+        IFNULL(leader, 2) as leader
        FROM expert_info_base
        ${whereClause}
        ORDER BY id ASC
@@ -1027,7 +1045,10 @@ router.get('/expertInfoBase/managerPage', async (req, res) => {
 
     res.json(successResponse({
       total,
-      list: rows,
+      list: rows.map(r => ({
+        ...r,
+        leader: Number(r.leader ?? 2)
+      })),
       current: p,
       size: ps
     }))

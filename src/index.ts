@@ -14,6 +14,8 @@ import expertNoticeRoutes from './routes/expertNotice'
 import systemRoutes from './routes/system'
 import { initRbacDatabase } from './services/rbacService'
 import { initVoiceRecordingSchema } from './services/voiceSchemaBootstrap'
+import { initCoreExtractSchema } from './services/extractSchemaBootstrap'
+import { syncLeaveStates } from './services/extractService'
 import { successResponse, errorResponse } from './types'
 import { vmsConfig } from './services/vms'
 import { voiceBoxService } from './services/voiceBox'
@@ -87,10 +89,18 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   res.status(500).json(errorResponse(err.message || '内部服务处理异常', 500))
 })
 
+let leaveSyncTimer: NodeJS.Timeout | null = null
+
 const server = app.listen(PORT, '0.0.0.0', async () => {
   await testDbConnection()
   await initRbacDatabase()
   await initVoiceRecordingSchema()
+  await initCoreExtractSchema()
+  await syncLeaveStates()
+  leaveSyncTimer = setInterval(() => {
+    void syncLeaveStates()
+  }, 10 * 60 * 1000)
+  leaveSyncTimer.unref()
   await ttsService.ensureDefaultNoticeAudio()
   if (vmsConfig.channel === 'voicebox' && vmsConfig.voiceBox.enabled) {
     voiceBoxService.start()
@@ -105,6 +115,10 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
 
 const shutdown = async (signal: string) => {
   console.log(`\n[Server] 收到 ${signal} 信号，正在优雅关闭服务...`)
+  if (leaveSyncTimer) {
+    clearInterval(leaveSyncTimer)
+    leaveSyncTimer = null
+  }
   voiceBoxService.stop()
   server.close(async () => {
     try {

@@ -8,6 +8,7 @@ import { successResponse, errorResponse } from '../types'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
 import { NATIVE_AREA_TREE, NATIVE_MAJOR_TREE, NATIVE_ENT_NAMES } from '../constants/nativeDictionaries'
 import { resolveRequestUser, requireRoles } from '../middleware/auth'
+import { computeLeaveState } from '../services/extractService'
 
 // ==============================================================================
 // 【内网机房配置备忘】原地调院生产内网私有 MinIO 附件服务配置
@@ -1681,8 +1682,8 @@ async function syncAvoidanceByLeave(leaveId: string | number) {
       affectedCount++
     }
 
-    // 解锁专家并保持休假标志
-    await pool.query(`UPDATE expert_info_base SET if_lock = 0, if_leave = 1 WHERE CAST(id AS CHAR) = ?`, [eiId])
+    // 解锁专家（if_leave 由请假时段状态机精确控制，不再无条件写死 1）
+    await pool.query(`UPDATE expert_info_base SET if_lock = 0 WHERE CAST(id AS CHAR) = ?`, [eiId])
 
     return { affectedCount, matchedCount: matchedResults.length }
   } catch (err: any) {
@@ -1701,22 +1702,47 @@ router.post('/expertInfoLeave/audit', requireRoles('zjgly', 'IdentityRole_36'), 
     )
 
     let affectedCount = 0
-    // 若通过，将专家状态置为休假 (if_leave = 1) 并自动联动回避与补抽
-    if (auditState === 1) {
-      await pool.query(
-        `UPDATE expert_info_base b
-         JOIN expert_info_leave l ON b.id = l.ei_id
-         SET b.if_leave = 1
-         WHERE CAST(l.id AS CHAR) = ?`,
+    let leaveStateLabel = ''
+    // 若通过，按 start_time / end_time 与当前时间动态判定 leave_state，并仅在当前生效区间内设置 if_leave = 1
+    if (Number(auditState) === 1) {
+      const [leaveRows] = await pool.query<RowDataPacket[]>(
+        `SELECT id, ei_id, start_time, end_time FROM expert_info_leave WHERE CAST(id AS CHAR) = ? LIMIT 1`,
         [String(id)]
       )
+      if (leaveRows && leaveRows.length > 0) {
+        const leave = leaveRows[0]
+        const nextLeaveState = computeLeaveState(leave.start_time, leave.end_time)
+        if (nextLeaveState === 1) {
+          await pool.query(
+            `UPDATE expert_info_leave SET leave_state = 1, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?`,
+            [String(id)]
+          )
+          await pool.query(
+            `UPDATE expert_info_base SET if_leave = 1 WHERE CAST(id AS CHAR) = ?`,
+            [String(leave.ei_id)]
+          )
+          leaveStateLabel = '（当前处于请假时段内，已置为休假生效中）'
+        } else if (nextLeaveState === 0) {
+          await pool.query(
+            `UPDATE expert_info_leave SET leave_state = 0, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?`,
+            [String(id)]
+          )
+          leaveStateLabel = '（尚未到达请假开始时间，已置为待生效，未提前锁定专家）'
+        } else {
+          await pool.query(
+            `UPDATE expert_info_leave SET leave_state = 2, leave_lose_time = NOW(), leave_lose_remark = '审批时假期已结束', last_update_time = NOW() WHERE CAST(id AS CHAR) = ?`,
+            [String(id)]
+          )
+          leaveStateLabel = '（请假时段已过期，已置为已失效）'
+        }
+      }
 
       const syncResult = await syncAvoidanceByLeave(id)
       affectedCount = syncResult.affectedCount
     }
 
-    const tip = auditState === 1
-      ? `请假审批通过并置为休假状态${affectedCount > 0 ? `，已自动同步回避 ${affectedCount} 个中签项目席位并初始化补抽` : ''}`
+    const tip = Number(auditState) === 1
+      ? `请假审批通过${leaveStateLabel}${affectedCount > 0 ? `，已自动同步回避 ${affectedCount} 个中签项目席位并初始化补抽` : ''}`
       : '请假审批已驳回'
     res.json(successResponse({ success: true, affectedCount }, tip))
   } catch (error: any) {

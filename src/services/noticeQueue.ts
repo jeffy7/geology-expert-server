@@ -2,6 +2,7 @@ import { pool } from '../config/db'
 import { voiceBoxService } from './voiceBox'
 import { ttsService } from './tts'
 import { vmsConfig, sendTtsVoice } from './vms'
+import { popNextSubstituteFromPool } from './extractService'
 import type { RowDataPacket } from 'mysql2'
 
 export interface QueueItem {
@@ -267,8 +268,11 @@ class NoticeQueueService {
 
         if (vmsConfig.channel === 'voicebox') {
           const callResult = await voiceBoxService.waitForCallResolution(50000)
-          if (callResult.status === 'agreed' || callResult.status === 'rejected') {
-            console.log(`[NoticeQueue] 专家 ${item.eiName} 已完成按键响应: ${callResult.status}`)
+          if (callResult.status === 'agreed') {
+            console.log(`[NoticeQueue] 专家 ${item.eiName} 已完成按键响应: agreed`)
+          } else if (callResult.status === 'rejected') {
+            console.log(`[NoticeQueue] 专家 ${item.eiName} 已完成按键响应: rejected`)
+            await this.enqueueSubstituteAfterFailure(item, '按键拒绝参会')
           } else {
             const nextRetry = item.retryNum + 1
             if (nextRetry < vmsConfig.retryNum) {
@@ -287,6 +291,7 @@ class NoticeQueueService {
                 `UPDATE notice_expert_callback SET retry_num = ?, remark = '三次未响应，视为不参与', last_update_time = NOW() WHERE call_id = ?`,
                 [nextRetry, callId]
               ).catch(() => {})
+              await this.enqueueSubstituteAfterFailure(item, '三次未响应视为不参与')
             }
           }
         }
@@ -301,6 +306,64 @@ class NoticeQueueService {
     setTimeout(() => {
       this.processNext()
     }, delayMs)
+  }
+
+  /**
+   * 专家拒接或 3 次未响应落库不参与后，从持久化备选候选池自动顺位递补下一位专家并入队外呼
+   */
+  private async enqueueSubstituteAfterFailure(item: QueueItem, reasonLabel: string) {
+    try {
+      const [rows] = await pool.query<RowDataPacket[]>(
+        `SELECT CAST(id AS CHAR) as id, group_id, condition_key, leader,
+                CAST(sext_rule_id AS CHAR) as sext_rule_id, ext_batch_num
+         FROM extract_rule_result
+         WHERE CAST(id AS CHAR) = ?
+         LIMIT 1`,
+        [String(item.id)]
+      )
+      const failedRow = rows[0]
+      if (!failedRow) return
+
+      const sub = await popNextSubstituteFromPool(item.projectId, item.ruleId, {
+        id: failedRow.id,
+        group_id: failedRow.group_id,
+        condition_key: failedRow.condition_key,
+        leader: failedRow.leader,
+        sext_rule_id: failedRow.sext_rule_id,
+        ext_batch_num: failedRow.ext_batch_num
+      })
+      if (!sub) {
+        console.warn(
+          `[NoticeQueue] ⚠️ 备选池已耗尽，无法继续自动递补 (projectId=${item.projectId}, ruleId=${item.ruleId}, slot=${failedRow.condition_key || item.groupId}, trigger=${reasonLabel})`
+        )
+        return
+      }
+
+      if (!sub.phone) {
+        console.warn(
+          `[NoticeQueue] ⚠️ 替补专家 ${sub.eiName}(${sub.eiId}) 缺少有效手机号，无法自动外呼`
+        )
+        return
+      }
+
+      if (!this.queue.some((q) => String(q.id) === String(sub.id))) {
+        this.queue.push({
+          id: sub.id,
+          projectId: sub.projectId,
+          ruleId: sub.ruleId,
+          groupId: sub.groupId,
+          eiId: sub.eiId,
+          eiName: sub.eiName,
+          phone: sub.phone,
+          retryNum: 0
+        })
+        console.log(
+          `[NoticeQueue] 🔁 专家 ${item.eiName} ${reasonLabel}，已从备选池自动顺位递补 ${sub.eiName}(${sub.phone}) 加入外呼队列`
+        )
+      }
+    } catch (err: any) {
+      console.error('[NoticeQueue] 自动顺位递补触发异常:', err.message)
+    }
   }
 
   /**

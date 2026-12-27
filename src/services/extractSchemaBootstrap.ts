@@ -63,23 +63,20 @@ export async function initCoreExtractSchema() {
     await ensureColumn('extract_rule_result', 'leader', "TINYINT(1) DEFAULT 0 COMMENT '是否组长: 1是 0否'")
     await ensureColumn('extract_rule_result', 'condition_key', "VARCHAR(128) DEFAULT NULL COMMENT '抽取条件槽位Key'")
 
-    // 5. 幂等补列 brace_rank: rank_weight 并按职称名称幂等回填未设权重行
-    await ensureColumn('brace_rank', 'rank_weight', "INT DEFAULT 1 COMMENT '职称权重(正高级4/副高级3/中级2/其余1)'")
+    // 5. 幂等补列 brace_rank: rank_weight 并按职称名称幂等回填权重（正高=4 / 高级=3 / 中级=2 / 其余=1）
+    await ensureColumn('brace_rank', 'rank_weight', "INT DEFAULT 1 COMMENT '职称权重(正高4/高级3/中级2/其余1)'")
     await pool.query(`
       UPDATE brace_rank
       SET rank_weight = CASE
-        WHEN rank_name LIKE '%正高级%' OR rank_name LIKE '%教授级%' THEN 4
-        WHEN rank_name LIKE '%副高级%' OR rank_name LIKE '%高级%' THEN 3
+        WHEN rank_name LIKE '%正高%' OR rank_name LIKE '%教授级%' THEN 4
+        WHEN rank_name LIKE '%副高%' OR rank_name LIKE '%高级%' THEN 3
         WHEN rank_name LIKE '%中级%' OR rank_name LIKE '%工程师%' THEN 2
         ELSE 1
       END
-      WHERE rank_weight IS NULL OR rank_weight = 0 OR (
-        rank_weight = 1 AND (
-          rank_name LIKE '%正高级%' OR rank_name LIKE '%教授级%'
-          OR rank_name LIKE '%副高级%' OR rank_name LIKE '%高级%'
-          OR rank_name LIKE '%中级%' OR rank_name LIKE '%工程师%'
-        )
-      )
+      WHERE rank_weight IS NULL OR rank_weight = 0
+        OR ((rank_name LIKE '%正高%' OR rank_name LIKE '%教授级%') AND rank_weight != 4)
+        OR ((rank_name LIKE '%副高%' OR rank_name LIKE '%高级%') AND rank_name NOT LIKE '%正高%' AND rank_weight != 3)
+        OR ((rank_name LIKE '%中级%' OR rank_name LIKE '%工程师%') AND rank_name NOT LIKE '%高%' AND rank_weight != 2)
     `)
 
     console.log('[ExtractSchema] 核心抽取与回避算法表结构自检完成')

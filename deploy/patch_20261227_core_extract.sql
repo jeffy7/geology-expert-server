@@ -110,18 +110,15 @@ DROP PROCEDURE IF EXISTS `sp_patch_core_extract_20261227`;
 -- 4. 存量数据回填: expert_info_base.if_latest NULL -> 1
 UPDATE `expert_info_base` SET `if_latest` = 1 WHERE `if_latest` IS NULL;
 
--- 5. 存量数据回填: brace_rank.rank_weight 按职称级别回填
+-- 5. 存量数据回填: brace_rank.rank_weight 按职称级别回填（正高=4 / 高级=3 / 中级=2 / 其余=1）
 UPDATE `brace_rank`
 SET `rank_weight` = CASE
-  WHEN `rank_name` LIKE '%正高级%' OR `rank_name` LIKE '%教授级%' THEN 4
-  WHEN `rank_name` LIKE '%副高级%' OR `rank_name` LIKE '%高级%' THEN 3
+  WHEN `rank_name` LIKE '%正高%' OR `rank_name` LIKE '%教授级%' THEN 4
+  WHEN `rank_name` LIKE '%副高%' OR `rank_name` LIKE '%高级%' THEN 3
   WHEN `rank_name` LIKE '%中级%' OR `rank_name` LIKE '%工程师%' THEN 2
   ELSE 1
 END
-WHERE `rank_weight` IS NULL OR `rank_weight` = 0 OR (
-  `rank_weight` = 1 AND (
-    `rank_name` LIKE '%正高级%' OR `rank_name` LIKE '%教授级%'
-    OR `rank_name` LIKE '%副高级%' OR `rank_name` LIKE '%高级%'
-    OR `rank_name` LIKE '%中级%' OR `rank_name` LIKE '%工程师%'
-  )
-);
+WHERE `rank_weight` IS NULL OR `rank_weight` = 0
+  OR ((`rank_name` LIKE '%正高%' OR `rank_name` LIKE '%教授级%') AND `rank_weight` != 4)
+  OR ((`rank_name` LIKE '%副高%' OR `rank_name` LIKE '%高级%') AND `rank_name` NOT LIKE '%正高%' AND `rank_weight` != 3)
+  OR ((`rank_name` LIKE '%中级%' OR `rank_name` LIKE '%工程师%') AND `rank_name` NOT LIKE '%高%' AND `rank_weight` != 2);

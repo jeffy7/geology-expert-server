@@ -15,77 +15,18 @@ import {
   resolveMajorLabel,
   saveCandidatePool
 } from '../services/extractService'
-import { NATIVE_MAJOR_TREE, NATIVE_AREA_TREE } from '../constants/nativeDictionaries'
 import { resolveRequestUser, requireRoles } from '../middleware/auth'
-import { AREA_DICT_MAP, MAJOR_DICT_MAP } from './expertSystem'
+import { getAuditStateName, getExtractStateName } from '../constants/enums'
+import { resolveMajorFromDb } from '../services/dictService'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
 
 const router = Router()
 
-// 辅助函数：根据专业代码递归查找中文专业名
-const lookupMajorName = (val: string): string => {
+// 辅助函数：根据专业代码实时查库获取中文专业名
+const lookupMajorName = async (val: string): Promise<string> => {
   if (!val) return ''
-  const searchTree = (nodes: any[]): string | null => {
-    for (const n of nodes) {
-      if (n.id === val || n.majorPath === val || n.code === val) return n.name || n.label
-      if (n.children && n.children.length > 0) {
-        const found = searchTree(n.children)
-        if (found) return found
-      }
-    }
-    return null
-  }
-  return searchTree(NATIVE_MAJOR_TREE) || val
-}
-
-// 辅助函数：根据地区代码/数组递归查找中文地区名
-const lookupAreaName = (val: any): string => {
-  if (!val) return '内蒙古自治区；包头市'
-  const flatVals = Array.isArray(val) ? val.flat(Infinity) : [val]
-  const names: string[] = []
-
-  const searchTree = (nodes: any[], target: string): string | null => {
-    for (const n of nodes) {
-      if (
-        String(n.id) === target ||
-        String(n.code) === target ||
-        n.name === target ||
-        n.majorPath === target ||
-        (n.code && target.endsWith(n.code))
-      ) {
-        return n.name
-      }
-      if (n.children && n.children.length > 0) {
-        const f = searchTree(n.children, target)
-        if (f) return f
-      }
-    }
-    return null
-  }
-
-  for (const v of flatVals) {
-    if (!v) continue
-    const strV = String(v)
-    if (strV.includes('包头') || strV === 'A-A02' || strV === 'A02' || strV === '3') {
-      if (!names.includes('包头市')) names.push('包头市')
-      continue
-    }
-    if (strV.includes('呼和浩特') || strV === 'A-A01' || strV === 'A01' || strV === '2') {
-      if (!names.includes('呼和浩特市')) names.push('呼和浩特市')
-      continue
-    }
-    const name = searchTree(NATIVE_AREA_TREE, strV)
-    if (name && !names.includes(name)) names.push(name)
-  }
-
-  if (names.length > 0) {
-    const hasAutonomous = names.some(n => n.includes('自治区'))
-    if (!hasAutonomous) {
-      return `内蒙古自治区；${names.join('、')}`
-    }
-    return names.join('；')
-  }
-  return '内蒙古自治区；包头市'
+  const hit = await resolveMajorFromDb(val)
+  return hit?.name || val
 }
 
 // ==========================================
@@ -176,8 +117,8 @@ router.get('/extractRule/page', async (req, res) => {
 
     const list = rows.map(item => ({
       ...item,
-      auditStateName: item.auditState === 1 ? '待审核' : item.auditState === 2 ? '审核通过' : item.auditState === 3 ? '审核驳回' : '未提交',
-      extractStateName: item.extractState === 1 ? '抽取中' : item.extractState === 2 ? '抽取完成' : '待抽取'
+      auditStateName: getAuditStateName(item.auditState),
+      extractStateName: getExtractStateName(item.extractState)
     }))
 
     res.json(successResponse({
@@ -954,7 +895,7 @@ const handleCoreExtract = async (req: any, res: any) => {
       for (let i = 0; i < memberMajors.length; i++) {
         if (slotSatisfied[i] >= slotTargets[i]) continue
         const mCode = String(memberMajors[i]?.major || '')
-        const mLabel = resolveMajorLabel(mCode)
+        const mLabel = await resolveMajorLabel(mCode, conn)
         if (mCode && (majorsText.includes(mCode) || majorsText.includes(mLabel))) {
           matchedIdx = i
           break
@@ -1009,7 +950,7 @@ const handleCoreExtract = async (req: any, res: any) => {
         })
 
         if (leaderCandidates.length < leaderDeficit) {
-          let errMsg = `【${resolveMajorLabel(leaderMajor)}】组长候选专家池不足，无法抽取 (缺少 ${leaderDeficit - leaderCandidates.length} 人)`
+          let errMsg = `【${await resolveMajorLabel(leaderMajor, conn)}】组长候选专家池不足，无法抽取 (缺少 ${leaderDeficit - leaderCandidates.length} 人)`
           if (snapshot.extractMethod === 'manual') {
             const detail = await diagnoseManualShortfall(
               conn,
@@ -1084,7 +1025,7 @@ const handleCoreExtract = async (req: any, res: any) => {
           })
 
           if (crewCandidates.length < mNum) {
-            let errMsg = `【${resolveMajorLabel(m.major)}】专家库候选池不足，无法补齐缺额 (缺少 ${mNum - crewCandidates.length} 人)！`
+            let errMsg = `【${await resolveMajorLabel(m.major, conn)}】专家库候选池不足，无法补齐缺额 (缺少 ${mNum - crewCandidates.length} 人)！`
             if (snapshot.extractMethod === 'manual') {
               const detail = await diagnoseManualShortfall(
                 conn,
@@ -1123,7 +1064,7 @@ const handleCoreExtract = async (req: any, res: any) => {
               candidate: cand
             })
             excludeEiIds.push(cand.id)
-            newlyExtractedResults.push({ id: resId, name: cand.ei_name, role: '组员', major: resolveMajorLabel(m.major) })
+            newlyExtractedResults.push({ id: resId, name: cand.ei_name, role: '组员', major: await resolveMajorLabel(m.major, conn) })
           }
         }
       }
@@ -1725,15 +1666,18 @@ router.post('/extractPreRule/extract', async (req, res) => {
         allMemberSlotsSatisfied = false
       }
 
+      const slotMajorLabel = await resolveMajorLabel(slot.major)
       const slotDraws = slotPool.slice(0, slotNum)
       for (const d of slotDraws) {
         excludeEiIds.push(d.id)
         memberCandidates.push({
           ...d,
-          slotMajorLabel: resolveMajorLabel(slot.major)
+          slotMajorLabel
         })
       }
     }
+
+    const resolvedLeaderMajorName = await lookupMajorName(parsed.leaderMajor)
 
     // 3. 组装沙盒模拟抽中名单 (Dry-Run, 不污染真实抽选记录表)
     const mockList = [
@@ -1744,7 +1688,7 @@ router.post('/extractPreRule/extract', async (req, res) => {
         eiPhone: l.phone || '-',
         phoneMask: l.phone ? l.phone.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2') : '-',
         entName: l.ent_name || '-',
-        majorName: l.major_names || lookupMajorName(parsed.leaderMajor) || '-',
+        majorName: l.major_names || resolvedLeaderMajorName || '-',
         rankName: l.rank_name || '-',
         areaText: l.area_text || '-',
         role: '评审组长'

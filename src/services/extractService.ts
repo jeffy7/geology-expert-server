@@ -1,5 +1,5 @@
 import { pool } from '../config/db'
-import { NATIVE_AREA_TREE, NATIVE_MAJOR_TREE } from '../constants/nativeDictionaries'
+import { getAreaLookup, getMajorLookup, resolveMajorFromDb, type DictEntry } from './dictService'
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise'
 
 export type DbExecutor = Pool | PoolConnection
@@ -103,48 +103,24 @@ export function nextExtractId(): string {
 }
 
 // =========================================================================
-// 2. 专业与地区字典索引（直接从静态字典树构建，无循环依赖）
+// 2. 专业与地区字典索引（实时查 DB，保证后台动态新增专业/字典立刻生效）
 // =========================================================================
-interface DictEntry {
-  shortCode: string
-  fullCode: string
-  name: string
-}
-
-const MAJOR_LOOKUP = new Map<string, DictEntry>()
-const AREA_LOOKUP = new Map<string, DictEntry>()
-
-function indexTree(nodes: any[], target: Map<string, DictEntry>) {
-  for (const node of nodes || []) {
-    const entry: DictEntry = {
-      shortCode: String(node.code || node.id || ''),
-      fullCode: String(node.majorPath || node.code || node.id || ''),
-      name: String(node.name || '')
-    }
-    for (const key of [node.id, node.code, node.customCode, node.majorPath, node.name]) {
-      if (key !== undefined && key !== null && String(key).trim() !== '') {
-        target.set(String(key).trim(), entry)
-      }
-    }
-    if (Array.isArray(node.children) && node.children.length > 0) {
-      indexTree(node.children, target)
-    }
-  }
-}
-
-indexTree(NATIVE_MAJOR_TREE as any[], MAJOR_LOOKUP)
-indexTree(NATIVE_AREA_TREE as any[], AREA_LOOKUP)
-
-export function resolveMajorLabel(codeOrName?: string | null): string {
+export async function resolveMajorLabel(
+  codeOrName?: string | null,
+  executor: DbExecutor = pool
+): Promise<string> {
   if (!codeOrName) return '评审专家'
   const key = String(codeOrName).trim()
-  const hit = MAJOR_LOOKUP.get(key)
+  const hit = await resolveMajorFromDb(key, { onlyEnabled: false }, executor)
   return hit?.name || key
 }
 
-function resolveMajorMatchTokens(majorVal: string): { fullCode: string; shortCode: string; name: string } {
+function resolveMajorMatchTokens(
+  majorVal: string,
+  majorLookup: Map<string, DictEntry>
+): { fullCode: string; shortCode: string; name: string } {
   const raw = String(majorVal).trim()
-  const hit = MAJOR_LOOKUP.get(raw)
+  const hit = majorLookup.get(raw)
   const shortCode = hit?.shortCode || (raw.includes('-') ? raw.split('-').pop()! : raw)
   const fullCode = hit?.fullCode || raw
   const name = hit?.name || raw
@@ -600,9 +576,12 @@ export async function loadRuleSnapshot(
   return parseRuleSnapshot(rawSnap)
 }
 
-function buildMajorWhereClause(majorVal?: string): { clause: string; params: any[] } {
+function buildMajorWhereClause(
+  majorVal: string | undefined,
+  majorLookup: Map<string, DictEntry>
+): { clause: string; params: any[] } {
   if (!majorVal || !String(majorVal).trim()) return { clause: '', params: [] }
-  const { fullCode, shortCode, name } = resolveMajorMatchTokens(majorVal)
+  const { fullCode, shortCode, name } = resolveMajorMatchTokens(majorVal, majorLookup)
   const clause = `AND (
     b.study_major = ? OR b.study_major LIKE ? OR b.study_major_name LIKE ?
     OR EXISTS (
@@ -620,14 +599,17 @@ function buildMajorWhereClause(majorVal?: string): { clause: string; params: any
   }
 }
 
-function buildAreaWhereClause(areas?: string[]): { clause: string; params: any[] } {
+function buildAreaWhereClause(
+  areas: string[] | undefined,
+  areaLookup: Map<string, DictEntry>
+): { clause: string; params: any[] } {
   const validAreas = normalizeAreaArray(areas)
   if (validAreas.length === 0) return { clause: '', params: [] }
   const ors: string[] = []
   const params: any[] = []
   for (const rawA of validAreas) {
     const cleanA = rawA.includes('；') ? rawA.split('；').pop()! : rawA.includes('/') ? rawA.split('/').pop()! : rawA
-    const hit = AREA_LOOKUP.get(cleanA) || AREA_LOOKUP.get(rawA)
+    const hit = areaLookup.get(cleanA) || areaLookup.get(rawA)
     const shortArea = hit?.shortCode || (cleanA.includes('-') ? cleanA.split('-').pop()! : cleanA)
     const cityName = hit?.name || cleanA
     ors.push(`(b.area_code = ? OR b.area_code = ? OR b.area_code LIKE ? OR b.area_text = ? OR b.area_text LIKE ?)`)
@@ -777,13 +759,17 @@ export async function queryEligibleCandidates(
     whereParts.push(`CAST(b.id AS CHAR) IN (${demandIds.map(() => '?').join(',')})`)
     params.push(...demandIds)
   } else {
-    // 非手动模式：应用专业与地区过滤
-    const majorFilter = buildMajorWhereClause(options.major)
+    // 非手动模式：实时查 DB 获取最新启用专业与区划映射
+    const [majorLookup, areaLookup] = await Promise.all([
+      getMajorLookup({ onlyEnabled: true }, db),
+      getAreaLookup(db)
+    ])
+    const majorFilter = buildMajorWhereClause(options.major, majorLookup)
     if (majorFilter.clause) {
       whereParts.push(majorFilter.clause.replace(/^AND\s+/i, ''))
       params.push(...majorFilter.params)
     }
-    const areaFilter = buildAreaWhereClause(options.areas)
+    const areaFilter = buildAreaWhereClause(options.areas, areaLookup)
     if (areaFilter.clause) {
       whereParts.push(areaFilter.clause.replace(/^AND\s+/i, ''))
       params.push(...areaFilter.params)

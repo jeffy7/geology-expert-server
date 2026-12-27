@@ -1,14 +1,31 @@
 import { Router } from 'express'
 import path from 'path'
 import fs from 'fs'
-import { execFileSync } from 'child_process'
 import multer from 'multer'
 import { pool } from '../config/db'
 import { successResponse, errorResponse } from '../types'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
-import { NATIVE_AREA_TREE, NATIVE_MAJOR_TREE, NATIVE_ENT_NAMES } from '../constants/nativeDictionaries'
+import { NATIVE_ENT_NAMES } from '../constants/nativeDictionaries'
 import { resolveRequestUser, requireRoles } from '../middleware/auth'
-import { computeLeaveState } from '../services/extractService'
+import { computeLeaveState, nextExtractId } from '../services/extractService'
+import {
+  getAreaLookup,
+  getMajorLookup,
+  normalizeCommonDictCode,
+  resolveAreaFromDb,
+  resolveEduFromDb,
+  translateCommonDictName
+} from '../services/dictService'
+import {
+  COMMON_DICT_PARENT_CODES,
+  getLeaveAuditStateName,
+  getLeaveStateName
+} from '../constants/enums'
+import {
+  executeExpertBatchImport,
+  generateDynamicImportTemplateBuffer,
+  parseExpertImportFile
+} from '../services/expertImportService'
 
 // ==============================================================================
 // 【内网机房配置备忘】原地调院生产内网私有 MinIO 附件服务配置
@@ -130,16 +147,17 @@ export const AREA_DICT_MAP: Record<string, { shortCode: string; fullCode: string
   '乌兰察布市': { shortCode: 'A09', fullCode: 'A-A09', name: '乌兰察布市' },
   '乌兰察布': { shortCode: 'A09', fullCode: 'A-A09', name: '乌兰察布市' },
 
-  'A-A10': { shortCode: 'A10', fullCode: 'A-A10', name: '锡林郭勒盟' },
-  'A10': { shortCode: 'A10', fullCode: 'A-A10', name: '锡林郭勒盟' },
-  '11': { shortCode: 'A10', fullCode: 'A-A10', name: '锡林郭勒盟' },
-  '锡林郭勒盟': { shortCode: 'A10', fullCode: 'A-A10', name: '锡林郭勒盟' },
-  '锡林郭勒': { shortCode: 'A10', fullCode: 'A-A10', name: '锡林郭勒盟' },
+  'A-A10': { shortCode: 'A10', fullCode: 'A-A10', name: '兴安盟' },
+  'A10': { shortCode: 'A10', fullCode: 'A-A10', name: '兴安盟' },
+  '11': { shortCode: 'A10', fullCode: 'A-A10', name: '兴安盟' },
+  '兴安盟': { shortCode: 'A10', fullCode: 'A-A10', name: '兴安盟' },
+  '兴安': { shortCode: 'A10', fullCode: 'A-A10', name: '兴安盟' },
 
-  'A-A11': { shortCode: 'A11', fullCode: 'A-A11', name: '兴安盟' },
-  'A11': { shortCode: 'A11', fullCode: 'A-A11', name: '兴安盟' },
-  '12': { shortCode: 'A11', fullCode: 'A-A11', name: '兴安盟' },
-  '兴安盟': { shortCode: 'A11', fullCode: 'A-A11', name: '兴安盟' },
+  'A-A11': { shortCode: 'A11', fullCode: 'A-A11', name: '锡林郭勒盟' },
+  'A11': { shortCode: 'A11', fullCode: 'A-A11', name: '锡林郭勒盟' },
+  '12': { shortCode: 'A11', fullCode: 'A-A11', name: '锡林郭勒盟' },
+  '锡林郭勒盟': { shortCode: 'A11', fullCode: 'A-A11', name: '锡林郭勒盟' },
+  '锡林郭勒': { shortCode: 'A11', fullCode: 'A-A11', name: '锡林郭勒盟' },
 
   'A-A12': { shortCode: 'A12', fullCode: 'A-A12', name: '阿拉善盟' },
   'A12': { shortCode: 'A12', fullCode: 'A-A12', name: '阿拉善盟' },
@@ -227,22 +245,35 @@ router.get('/expert-system-project/page', async (req, res) => {
       [...params, ps, offset]
     )
 
-    // 格式化扩展属性，提取各业务字段
-    const list = rows.map(r => {
+    // 格式化扩展属性，实时通过 dictService 翻译 5 大通用字典名称
+    const list = await Promise.all(rows.map(async r => {
       let ext: any = {}
       try {
         ext = r.extInfo ? JSON.parse(r.extInfo) : {}
       } catch (e) {}
 
+      const [censorName, scaleName, masterMineralsName, reviewCategoryName, applyReasonName] = await Promise.all([
+        translateCommonDictName(COMMON_DICT_PARENT_CODES.CENSOR_TYPE, r.censor),
+        translateCommonDictName(COMMON_DICT_PARENT_CODES.MINE_SCALE, r.scale),
+        translateCommonDictName(COMMON_DICT_PARENT_CODES.MASTER_MINERALS, r.masterMinerals),
+        translateCommonDictName(COMMON_DICT_PARENT_CODES.REVIEW_CATEGORY, r.reviewCategory),
+        translateCommonDictName(COMMON_DICT_PARENT_CODES.APPLY_REASON, ext.applyReason || ext.applyReasonName)
+      ])
+
       return {
         ...r,
+        censorName,
+        scaleName,
+        masterMineralsName,
+        reviewCategoryName,
+        applyReason: ext.applyReason || '',
+        applyReasonName: applyReasonName || ext.applyReasonName || '',
         inputOrgName: ext.inputOrgName || '',
         compileUnitName: ext.compileUnitName || '',
         docRoom: ext.docRoom || '',
-        applyReasonName: ext.applyReasonName || '',
         experimentOrgName: ext.experimentOrgName || ''
       }
-    })
+    }))
 
     res.json(successResponse({
       total,
@@ -413,38 +444,13 @@ router.get('/expert-system-project/:id', async (req, res) => {
     )
     const ruleItem = ruleRows[0] || null
 
-    const censorMap: Record<string, string> = { '29': '会议审查', '30': '函审' }
-    const scaleMap: Record<string, string> = {
-      '1777534261857419266': '小型/露天',
-      '31': '中型/露天',
-      '1752594205687320577': '大型及以上/露天',
-      '1777534357860843522': '小型/井工',
-      '1777534581882814465': '中型/井工',
-      '1777534627139354626': '大型及以上/井工',
-      '1777534787143663618': '小型',
-      '1777534819766960130': '中型',
-      '1777534850620260353': '大型及以上',
-      '1960616139477790721': '其他'
-    }
-    const mineralMap: Record<string, string> = {
-      '33': '煤矿',
-      '1752594044705738753': '金属',
-      '1777533589338521602': '非金属',
-      '1777534019334373377': '矿泉水',
-      '1777533950753308674': '地热',
-      '1777534138448412673': '煤层气'
-    }
-    const reviewCategoryMap: Record<string, string> = {
-      '35': '矿产资源储量报告评审',
-      '36': '开发利用方案审查',
-      '37': '非法采矿、破坏性采矿造成矿产资源破坏的价值鉴定',
-      '38': '压覆报告评审',
-      '39': '压覆查询',
-      '40': '储量统计质量监控',
-      '41': '其他',
-      '1960615227459940353': '勘查方案评审',
-      '1960615434952159234': '开采方案评审'
-    }
+    const [censorName, scaleName, masterMineralsName, reviewCategoryName, applyReasonName] = await Promise.all([
+      translateCommonDictName(COMMON_DICT_PARENT_CODES.CENSOR_TYPE, r.censor),
+      translateCommonDictName(COMMON_DICT_PARENT_CODES.MINE_SCALE, r.scale),
+      translateCommonDictName(COMMON_DICT_PARENT_CODES.MASTER_MINERALS, r.masterMinerals),
+      translateCommonDictName(COMMON_DICT_PARENT_CODES.REVIEW_CATEGORY, r.reviewCategory),
+      translateCommonDictName(COMMON_DICT_PARENT_CODES.APPLY_REASON, ext.applyReason || ext.applyReasonName)
+    ])
 
     const expOrg = ext.experimentOrgName || ext.testOrgName || ''
     const compOrg = ext.compileUnitName || ext.inputOrgName || ''
@@ -452,10 +458,10 @@ router.get('/expert-system-project/:id', async (req, res) => {
     res.json(successResponse({
       ...r,
       id: String(r.id),
-      censorName: censorMap[r.censor] || r.censorName || (r.censor === '29' ? '会议审查' : (r.censor === '30' ? '函审' : r.censor)) || '',
-      scaleName: scaleMap[r.scale] || r.scaleName || r.scale || '',
-      masterMineralsName: mineralMap[r.masterMinerals] || r.masterMineralsName || r.masterMinerals || '',
-      reviewCategoryName: reviewCategoryMap[r.reviewCategory] || r.reviewCategoryName || r.reviewCategory || '',
+      censorName,
+      scaleName,
+      masterMineralsName,
+      reviewCategoryName,
       avoidExpertIds,
       rule: ruleItem ? {
         totalExpertCount: ruleItem.total_expert_count,
@@ -467,7 +473,8 @@ router.get('/expert-system-project/:id', async (req, res) => {
       inputOrgName: compOrg,
       compileUnitName: compOrg,
       docRoom: ext.docRoom || '',
-      applyReasonName: ext.applyReasonName || '',
+      applyReason: ext.applyReason || '',
+      applyReasonName: applyReasonName || ext.applyReasonName || '',
       experimentOrgName: expOrg,
       testOrgName: expOrg,
       joinUserList: ext.joinUserList || []
@@ -548,22 +555,23 @@ const handleSaveOrUpdateProject = async (req: any, res: any) => {
     const bidEvaluationTime = String(data.bidEvaluationTime || '').trim()
     const linkMan = String(data.linkMan || '').trim()
     const linkPhone = String(data.linkPhone || '').trim()
-    const censor = String(data.censor || '').trim()
+    const rawCensor = String(data.censor || '').trim()
     const acceptanceNo = String(data.acceptanceNo || '').trim()
-    const scale = String(data.scale || '').trim()
-    const masterMinerals = String(data.masterMinerals || '').trim()
-    const reviewCategory = String(data.reviewCategory || '').trim()
+    const rawScale = String(data.scale || '').trim()
+    const rawMasterMinerals = String(data.masterMinerals || '').trim()
+    const rawReviewCategory = String(data.reviewCategory || '').trim()
+    const rawApplyReason = String(data.applyReason || data.applyReasonName || '').trim()
 
     // 校验必填项（对齐 ProjectDTO @NotNull，注：fileIds 按待确认决策暂保持非必填）
     const requiredChecks: Array<[string, string]> = [
       [projectName, '项目名称不能为空'],
       [bidEvaluationTime, '评标时间不能为空'],
       [evaluationRoom, '评审地点不能为空'],
-      [censor, '审查形式不能为空'],
+      [rawCensor, '审查形式不能为空'],
       [acceptanceNo, '受理编号不能为空'],
-      [scale, '申报矿山建设规模不能为空'],
-      [masterMinerals, '主要矿种不能为空'],
-      [reviewCategory, '评审品目不能为空'],
+      [rawScale, '申报矿山建设规模不能为空'],
+      [rawMasterMinerals, '主要矿种不能为空'],
+      [rawReviewCategory, '评审品目不能为空'],
       [linkMan, '联系人不能为空'],
       [linkPhone, '联系电话不能为空']
     ]
@@ -582,6 +590,16 @@ const handleSaveOrUpdateProject = async (req: any, res: any) => {
       return
     }
 
+    // 统一将 5 大项目字典规整为稳定 code 落库（兼容前端传 code、旧 ID 或旧中文）
+    const [censor, scale, masterMinerals, reviewCategory, applyReasonCode, applyReasonLabel] = await Promise.all([
+      normalizeCommonDictCode(COMMON_DICT_PARENT_CODES.CENSOR_TYPE, rawCensor),
+      normalizeCommonDictCode(COMMON_DICT_PARENT_CODES.MINE_SCALE, rawScale),
+      normalizeCommonDictCode(COMMON_DICT_PARENT_CODES.MASTER_MINERALS, rawMasterMinerals),
+      normalizeCommonDictCode(COMMON_DICT_PARENT_CODES.REVIEW_CATEGORY, rawReviewCategory),
+      normalizeCommonDictCode(COMMON_DICT_PARENT_CODES.APPLY_REASON, rawApplyReason),
+      translateCommonDictName(COMMON_DICT_PARENT_CODES.APPLY_REASON, rawApplyReason)
+    ])
+
     const operator = resolveRequestUser(req)
     const now = new Date()
     const insertYear = String(now.getFullYear())
@@ -590,7 +608,8 @@ const handleSaveOrUpdateProject = async (req: any, res: any) => {
       inputOrgName: data.inputOrgName || data.compileUnitName || '',
       compileUnitName: data.compileUnitName || data.inputOrgName || '',
       docRoom: data.docRoom || '',
-      applyReasonName: data.applyReasonName || '',
+      applyReason: applyReasonCode,
+      applyReasonName: applyReasonLabel || data.applyReasonName || '',
       experimentOrgName: data.experimentOrgName || '',
       joinUserList: data.joinUserList || []
     }
@@ -1054,32 +1073,15 @@ router.get('/expertInfoBase/allEntName', async (req, res) => {
   }
 })
 
-// 14.1 专家名录导入模板下载 GET /etbApi/expert-system/expertInfoBase/template
-router.get('/expertInfoBase/template', (_req, res) => {
+// 14.1 专家名录动态导入模板下载 GET /etbApi/expert-system/expertInfoBase/template
+router.get('/expertInfoBase/template', async (_req, res) => {
   try {
-    // 优先提供用户定制的标准模板文件，后续若替换模板只需更新 templates/ 目录对应文件
-    const candidatePaths = [
-      path.resolve(__dirname, '../../templates/专家批量导入模版.xlsx'),
-      path.resolve(process.cwd(), 'templates/专家批量导入模版.xlsx'),
-      path.join(uploadDir, 'templates/专家批量导入模版.xlsx')
-    ]
-    for (const p of candidatePaths) {
-      if (fs.existsSync(p)) {
-        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-        res.setHeader('Content-Disposition', 'attachment; filename=' + encodeURIComponent('专家批量导入模版.xlsx'))
-        return res.sendFile(p)
-      }
-    }
-
-    // fallback 为用户标准 14 列表头 CSV 模板
-    const csvContent = '\uFEFF专家批量导入模版,,,,,,,,,,,,,\n' +
-      '专家姓名,所属专业,是否退休,是否组长,专家性别,专家身份证号,手机号,单位统一社会信用代码,所属单位,所属地区,学历,所学专业,职称,申请方式\n' +
-      '测试1,地质矿产（煤炭）,否,是,男,150102198001012219,18600000000,91150100MA0N5Y0001,内蒙古地质矿产勘查有限责任公司,内蒙古自治区-呼和浩特市,博士,矿山工程,正高,批量导入\n'
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8')
-    res.setHeader('Content-Disposition', 'attachment; filename=' + encodeURIComponent('专家批量导入模版.csv'))
-    res.send(csvContent)
+    const buffer = await generateDynamicImportTemplateBuffer()
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    res.setHeader('Content-Disposition', 'attachment; filename=' + encodeURIComponent('专家批量导入模版.xlsx'))
+    res.send(buffer)
   } catch (error: any) {
-    res.status(500).json(errorResponse('下载模板失败: ' + error.message))
+    res.status(500).json(errorResponse('生成动态导入模板失败: ' + error.message))
   }
 })
 
@@ -1118,7 +1120,7 @@ router.get('/expertInfoBase/:id', async (req, res) => {
 
     const expert = rows[0]
 
-    // 查询专业与职称关联
+    // 查询专业与职称关联（兼容 major_path 如 A-A01、major_code 如 A01 及历史 id）
     const [majors] = await pool.query<RowDataPacket[]>(
       `SELECT 
         CAST(m.id AS CHAR) as id,
@@ -1130,30 +1132,42 @@ router.get('/expertInfoBase/:id', async (req, res) => {
         IFNULL(m.rank_name, r.rank_name) as rankName
        FROM expert_info_major m
        LEFT JOIN brace_rank r ON CAST(m.rank_code AS CHAR) = CAST(r.id AS CHAR)
-       LEFT JOIN brace_major bm ON CAST(m.major_code AS CHAR) = CAST(bm.id AS CHAR)
+       LEFT JOIN brace_major bm ON (
+         m.major_code = bm.major_path
+         OR m.major_code = bm.major_code
+         OR CAST(m.major_code AS CHAR) = CAST(bm.id AS CHAR)
+       ) AND (bm.del_flag = 0 OR bm.del_flag IS NULL)
        WHERE CAST(m.ei_id AS CHAR) = ?`,
       [id]
     )
 
     expert.majorList = majors
 
-    // 智能字典反查：当 degreeName 为空或纯数字时，依据 degree 回填汉字
+    // 实时查库反查学历名称
     if (!expert.degreeName || /^\d+$/.test(expert.degreeName)) {
-      const code = expert.degreeName || expert.degree
-      if (code && DEGREE_DICT_MAP[String(code)]) {
-        expert.degreeName = DEGREE_DICT_MAP[String(code)]
+      const eduHit = await resolveEduFromDb(expert.degreeName || expert.degree)
+      if (eduHit) {
+        expert.degreeName = eduHit.name
       }
     }
 
     // 当 studyMajorName 为空或纯数字时，依据 studyMajor 回填
     if (!expert.studyMajorName || /^\d+$/.test(expert.studyMajorName)) {
-      expert.studyMajorName = '地质资源与地质工程'
+      if (expert.studyMajor) {
+        const [smRows] = await pool.query<RowDataPacket[]>(
+          `SELECT name FROM brace_dict WHERE type = 'learn_major' AND CAST(id AS CHAR) = ? LIMIT 1`,
+          [String(expert.studyMajor)]
+        )
+        if (smRows[0]?.name) {
+          expert.studyMajorName = smRows[0].name
+        }
+      }
     }
 
-    // 当 areaText 为空但有 areaCode 时，回填
+    // 实时查库反查地区名称
     if (!expert.areaText && expert.areaCode) {
-      const aInfo = AREA_DICT_MAP[expert.areaCode]
-      if (aInfo) expert.areaText = aInfo.name
+      const aInfo = await resolveAreaFromDb(expert.areaCode)
+      if (aInfo) expert.areaText = aInfo.fullName || aInfo.name
     }
 
     res.json(successResponse(expert))
@@ -1209,8 +1223,8 @@ router.get('/expertInfoLeave/managePage', async (req, res) => {
         DATE_FORMAT(IFNULL(l.apply_time, l.insert_time), '%Y-%m-%d %H:%i') as applyTime,
         DATE_FORMAT(IFNULL(l.insert_time, l.apply_time), '%Y-%m-%d %H:%i') as insertTime,
         IF(l.leave_type = 1, '因公出差', '请假') as leaveType,
-        IF(l.audit_state = 1, '审批通过', IF(l.audit_state = 3, '已撤回', '待审核')) as auditStateName,
-        IFNULL(l.audit_state, 1) as auditState,
+        IFNULL(l.audit_state, 0) as auditState,
+        IFNULL(l.leave_state, 2) as leaveState,
         DATE_FORMAT(l.start_time, '%Y-%m-%d') as startTime,
         DATE_FORMAT(l.end_time, '%Y-%m-%d') as endTime,
         l.leave_reason as leaveReason
@@ -1222,10 +1236,16 @@ router.get('/expertInfoLeave/managePage', async (req, res) => {
       [...params, ps, offset]
     )
 
+    const formattedRows = rows.map(r => ({
+      ...r,
+      auditStateName: getLeaveAuditStateName(r.auditState),
+      leaveStateName: getLeaveStateName(r.leaveState)
+    }))
+
     res.json(successResponse({
       total: Number(total),
-      list: rows,
-      records: rows,
+      list: formattedRows,
+      records: formattedRows,
       current: p,
       size: ps
     }))
@@ -1261,7 +1281,12 @@ router.get('/expertInfoLeave/:id', async (req, res) => {
     )
 
     if (rows.length > 0) {
-      res.json(successResponse(rows[0]))
+      const row = rows[0]
+      res.json(successResponse({
+        ...row,
+        auditStateName: getLeaveAuditStateName(row.auditState),
+        leaveStateName: getLeaveStateName(row.leaveState)
+      }))
     } else {
       res.status(404).json(errorResponse('未找到指定的专家请假申请记录'))
     }
@@ -1692,8 +1717,8 @@ async function syncAvoidanceByLeave(leaveId: string | number) {
   }
 }
 
-// 12. 专家请假审批 POST /etbApi/expert-system/expertInfoLeave/audit
-router.post('/expertInfoLeave/audit', requireRoles('zjgly', 'IdentityRole_36'), async (req, res) => {
+// 12. 专家请假审批（统一 POST 与 PUT 逻辑，按起止时段动态判定 leave_state）
+const handleAuditLeave = async (req: any, res: any) => {
   try {
     const { id, auditState } = req.body
     await pool.query(
@@ -1748,7 +1773,10 @@ router.post('/expertInfoLeave/audit', requireRoles('zjgly', 'IdentityRole_36'), 
   } catch (error: any) {
     res.status(500).json(errorResponse('请假审批异常: ' + error.message))
   }
-})
+}
+
+router.post('/expertInfoLeave/audit', requireRoles('zjgly', 'IdentityRole_36'), handleAuditLeave)
+router.put('/expertInfoLeave/audit', requireRoles('zjgly', 'IdentityRole_36'), handleAuditLeave)
 
 // 13. 立项人 - 评委履职评价列表 GET /etbApi/expert-system/evaluate/list
 router.get('/evaluate/list', async (req, res) => {
@@ -1941,19 +1969,23 @@ router.post('/expertInfoBase/update', async (req, res) => {
       }
     }
 
-    // 3. 执行更新专家主表（保证编码与汉字名称双向同步更新）
+    // 3. 执行更新专家主表（实时查库双向同步地区、学历、所学专业编码与名称）
     let resolvedAreaCode: string | null = null
     if (areaText) {
-      const cleanA = areaText.includes('-') ? areaText.split('-').pop()!.trim() : areaText.trim()
-      const aInfo = AREA_DICT_MAP[cleanA] || AREA_DICT_MAP[areaText]
+      const aInfo = await resolveAreaFromDb(areaText)
       if (aInfo) {
         resolvedAreaCode = aInfo.fullCode
       }
     }
 
     let resolvedDegree: string | null = null
-    if (degreeName && DEGREE_REVERSE_MAP[degreeName]) {
-      resolvedDegree = DEGREE_REVERSE_MAP[degreeName]
+    let resolvedDegreeName: string | null = degreeName ?? null
+    if (degreeName) {
+      const eduHit = await resolveEduFromDb(degreeName)
+      if (eduHit) {
+        resolvedDegree = eduHit.id
+        resolvedDegreeName = eduHit.name
+      }
     }
 
     let resolvedStudyMajor: string | null = null
@@ -1994,7 +2026,7 @@ router.post('/expertInfoBase/update', async (req, res) => {
         resolvedStudyMajor ?? null,
         studyMajorName ?? null,
         resolvedDegree ?? null,
-        degreeName ?? null,
+        resolvedDegreeName ?? null,
         leader !== undefined ? Number(leader) : null,
         ifRetire !== undefined ? Number(ifRetire) : null,
         String(id)
@@ -2010,20 +2042,23 @@ router.post('/expertInfoBase/update', async (req, res) => {
       const rankMap = new Map<string, string>()
       allRanks.forEach(r => rankMap.set(r.rank_name, String(r.id)))
 
-      const [allMajors] = await pool.query<RowDataPacket[]>('SELECT id, major_name, major_code, major_path FROM brace_major')
-      const majorMap = new Map<string, string>()
+      const [allMajors] = await pool.query<RowDataPacket[]>(
+        `SELECT id, major_name, major_code, major_path FROM brace_major WHERE (del_flag = 0 OR del_flag IS NULL)`
+      )
+      const majorMap = new Map<string, { path: string; name: string }>()
       allMajors.forEach(m => {
-        const code = m.major_path || m.major_code || String(m.id)
-        majorMap.set(m.major_name, code)
-        if (m.major_code) majorMap.set(m.major_code, code)
-        if (m.major_path) majorMap.set(m.major_path, code)
+        const pathCode = m.major_path || m.major_code || String(m.id)
+        const entry = { path: pathCode, name: String(m.major_name || '') }
+        majorMap.set(String(m.id), entry)
+        if (m.major_name) majorMap.set(String(m.major_name), entry)
+        if (m.major_code) majorMap.set(String(m.major_code), entry)
+        if (m.major_path) majorMap.set(String(m.major_path), entry)
       })
 
       for (const m of majors) {
-        if (!m.majorName) continue
-        const mId = Date.now().toString() + Math.floor(Math.random() * 1000)
+        if (!m.majorName && !m.majorCode) continue
+        const mId = nextExtractId()
 
-        // 智能获取 rankCode，避免空字符串导致 bigint 报错
         let rankCode = m.rankCode !== undefined && m.rankCode !== null ? String(m.rankCode).trim() : ''
         if ((!rankCode || !/^\d+$/.test(rankCode)) && m.rankName && rankMap.has(m.rankName)) {
           rankCode = rankMap.get(m.rankName)!
@@ -2032,19 +2067,16 @@ router.post('/expertInfoBase/update', async (req, res) => {
           rankCode = '0'
         }
 
-        // 智能获取 majorCode（优先映射规范的大类专业路径如 A-A01）
-        let majorCode = m.majorCode !== undefined && m.majorCode !== null ? String(m.majorCode).trim() : ''
-        if ((!majorCode || /^\d+$/.test(majorCode)) && m.majorName && majorMap.has(m.majorName)) {
-          majorCode = majorMap.get(m.majorName)!
-        }
-        if (!majorCode) {
-          majorCode = 'A-A01'
-        }
+        // 统一按 major_path（如 A-A01）落库
+        const rawMajorCode = m.majorCode !== undefined && m.majorCode !== null ? String(m.majorCode).trim() : ''
+        const hitMajor = (rawMajorCode && majorMap.get(rawMajorCode)) || (m.majorName && majorMap.get(String(m.majorName).trim())) || null
+        const majorCode = hitMajor ? hitMajor.path : (rawMajorCode || 'A-A01')
+        const majorName = hitMajor ? hitMajor.name : (m.majorName || '')
 
         await pool.query(
           `INSERT INTO expert_info_major (id, ei_id, major_code, rank_code, major_name, rank_name, insert_time)
            VALUES (?, ?, ?, ?, ?, ?, NOW())`,
-          [mId, String(id), majorCode, rankCode, m.majorName, m.rankName || '']
+          [mId, String(id), majorCode, rankCode, majorName, m.rankName || '']
         )
       }
     }
@@ -2115,113 +2147,17 @@ router.post('/expertInfoBase/update', async (req, res) => {
   }
 })
 
-// 内部解析 Excel/CSV 文件
-function parseImportRows(filePath: string, originalName: string): { headers: Record<string, number>, rows: { rowNum: number, data: Record<string, string> }[] } {
-  const ext = path.extname(originalName).toLowerCase()
-  const rawRows: { rowIndex: number, cols: string[] }[] = []
-
-  if (ext === '.xlsx') {
-    const stringsXml = execFileSync('unzip', ['-p', filePath, 'xl/sharedStrings.xml'], { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 })
-    const sheetXml = execFileSync('unzip', ['-p', filePath, 'xl/worksheets/sheet1.xml'], { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 })
-
-    const strings: string[] = []
-    const siMatches = stringsXml.match(/<si[\s\S]*?<\/si>/g) || []
-    for (const si of siMatches) {
-      const tMatches = si.match(/<t[\s\S]*?>([\s\S]*?)<\/t>/g) || []
-      let text = ''
-      for (const t of tMatches) {
-        const m = t.match(/<t[\s\S]*?>([\s\S]*?)<\/t>/)
-        if (m) text += m[1]
-      }
-      strings.push(text)
-    }
-
-    const rowMatches = sheetXml.match(/<row[\s\S]*?<\/row>/g) || []
-    for (const rXml of rowMatches) {
-      const rNumMatch = rXml.match(/r=\"(\d+)\"/)
-      const rIndex = rNumMatch ? parseInt(rNumMatch[1], 10) : rawRows.length + 1
-      const cMatches = rXml.match(/<c[\s\S]*?<\/c>|<c[^\/>]*\/>/g) || []
-      const rowCols: string[] = []
-      for (const c of cMatches) {
-        const refMatch = c.match(/r=\"([A-Z]+)\d+\"/)
-        if (!refMatch) continue
-        const colLetter = refMatch[1]
-        let colIdx = 0
-        for (let i = 0; i < colLetter.length; i++) {
-          colIdx = colIdx * 26 + (colLetter.charCodeAt(i) - 64)
-        }
-        colIdx = colIdx - 1
-
-        const isString = /t=\"s\"/.test(c)
-        const vMatch = c.match(/<v>([\s\S]*?)<\/v>/)
-        let val = vMatch ? vMatch[1] : ''
-        if (isString && val !== '') {
-          const idx = parseInt(val, 10)
-          val = strings[idx] !== undefined ? strings[idx] : val
-        }
-        rowCols[colIdx] = (val || '').trim()
-      }
-      rawRows.push({ rowIndex: rIndex, cols: rowCols })
-    }
-  } else {
-    const content = fs.readFileSync(filePath, 'utf8')
-    const cleanContent = content.charCodeAt(0) === 0xFEFF ? content.slice(1) : content
-    const lines = cleanContent.split(/\r?\n/)
-    let lineIdx = 1
-    for (const line of lines) {
-      if (line.trim().length > 0) {
-        const cols = line.split(',').map(c => c.trim().replace(/^"|"$/g, ''))
-        rawRows.push({ rowIndex: lineIdx, cols })
-      }
-      lineIdx++
-    }
-  }
-
-  // 识别表头行（包含“专家姓名”）
-  let headerIndex = -1
-  let headerCols: string[] = []
-  for (let i = 0; i < rawRows.length; i++) {
-    const r = rawRows[i]
-    if (r.cols.includes('专家姓名') && (r.cols.includes('所属专业') || r.cols.includes('手机号'))) {
-      headerIndex = i
-      headerCols = r.cols
-      break
-    }
-  }
-
-  if (headerIndex === -1) {
-    throw new Error('未识别到包含【专家姓名】的标准表头行，请使用规范模板！')
-  }
-
-  const headers: Record<string, number> = {}
-  for (let colIdx = 0; colIdx < headerCols.length; colIdx++) {
-    const name = headerCols[colIdx]
-    if (name) headers[name.trim()] = colIdx
-  }
-
-  const rows: { rowNum: number, data: Record<string, string> }[] = []
-  for (let i = headerIndex + 1; i < rawRows.length; i++) {
-    const r = rawRows[i]
-    const rowObj: Record<string, string> = {}
-    let hasVal = false
-    for (const [name, colIdx] of Object.entries(headers)) {
-      const val = (r.cols[colIdx] || '').trim()
-      rowObj[name] = val
-      if (val) hasVal = true
-    }
-    if (hasVal) {
-      rows.push({ rowNum: r.rowIndex, data: rowObj })
-    }
-  }
-
-  return { headers, rows }
-}
-
 // 16. 专家管理员 - 批量导入专家名录 POST /etbApi/expert-system/expertInfoBase/import
+// 支持 ?dryRun=true（仅全量校验不写库）与 ?atomic=true|false（默认 true，任一行错误整批不落库）
 router.post('/expertInfoBase/import', upload.single('file'), async (req, res) => {
   let tempFilePath: string | null = null
   try {
-    let rowsToProcess: { rowNum: number, data: Record<string, string> }[] = []
+    const dryRunRaw = String(req.query.dryRun ?? req.body?.dryRun ?? 'false').toLowerCase()
+    const dryRun = dryRunRaw === 'true' || dryRunRaw === '1'
+    const atomicRaw = String(req.query.atomic ?? req.body?.atomic ?? 'true').toLowerCase()
+    const atomic = !(atomicRaw === 'false' || atomicRaw === '0')
+
+    let rowsToProcess: { rowNum: number; data: Record<string, string> }[] = []
 
     if (req.file) {
       tempFilePath = req.file.path
@@ -2230,7 +2166,7 @@ router.post('/expertInfoBase/import', upload.single('file'), async (req, res) =>
         originalName = Buffer.from(req.file.originalname, 'latin1').toString('utf8')
       } catch (e) {}
 
-      const parsed = parseImportRows(tempFilePath, originalName)
+      const parsed = await parseExpertImportFile(tempFilePath, originalName)
       rowsToProcess = parsed.rows
     } else if (Array.isArray(req.body.expertList) && req.body.expertList.length > 0) {
       rowsToProcess = req.body.expertList.map((item: any, idx: number) => ({
@@ -2238,272 +2174,25 @@ router.post('/expertInfoBase/import', upload.single('file'), async (req, res) =>
         data: item
       }))
     } else {
-      return res.status(400).json(errorResponse('未检测到需要导入的文件或数据'))
+      return res.status(400).json(errorResponse('未检测到需要导入的文件或数据', 400))
     }
 
     if (rowsToProcess.length === 0) {
-      return res.status(400).json(errorResponse('导入文件中未检测到有效的专家数据行，请检查后重新上传！'))
+      return res.status(400).json(errorResponse('导入文件中未检测到有效的专家数据行，请检查后重新上传！', 400))
     }
 
-    // 预查询数据库字典
-    const [dbMajors] = await pool.query<RowDataPacket[]>(
-      'SELECT id, major_name, major_code, major_path FROM brace_major WHERE major_status = 0'
-    )
-    const [dbRanks] = await pool.query<RowDataPacket[]>(
-      'SELECT id, rank_name FROM brace_rank WHERE rank_status = 1 OR rank_status IS NULL OR rank_status = 0'
-    )
+    const result = await executeExpertBatchImport(rowsToProcess, { dryRun, atomic })
 
-    // 收集待导入的全部有效手机号，以手机号作为唯一标准在数据库中查重
-    const allImportPhones = rowsToProcess
-      .map(item => (item.data['手机号'] || item.data['phone'] || '').trim())
-      .filter(p => /^1\d{10}$/.test(p))
-
-    let dbExistingPhones = new Set<string>()
-    if (allImportPhones.length > 0) {
-      const [existingPhoneRows] = await pool.query<RowDataPacket[]>(
-        'SELECT phone FROM expert_info_base WHERE phone IN (?)',
-        [allImportPhones]
-      )
-      dbExistingPhones = new Set(existingPhoneRows.map(r => String(r.phone).trim()))
+    let summaryMsg: string
+    if (dryRun) {
+      summaryMsg = `预检完成：共检测 ${result.totalCount} 条，校验通过 ${result.validCount} 条，失败 ${result.failCount} 条（未写入数据库）。`
+    } else if (atomic && result.failCount > 0) {
+      summaryMsg = `原子导入阻断：共检测 ${result.totalCount} 条，存在 ${result.failCount} 条校验错误，整批未落库，请修正后重试。`
+    } else {
+      summaryMsg = `共检测 ${result.totalCount} 条数据，成功导入 ${result.successCount} 条，校验失败 ${result.failCount} 条（耗时 ${result.durationMs}ms）。`
     }
 
-    const [dbEduRows] = await pool.query<RowDataPacket[]>(
-      `SELECT CAST(id AS CHAR) as id, name FROM brace_dict WHERE type = 'edu' AND (del_flag = 0 OR del_flag IS NULL)`
-    )
-    const [dbLearnMajorRows] = await pool.query<RowDataPacket[]>(
-      `SELECT CAST(id AS CHAR) as id, name FROM brace_dict WHERE type = 'learn_major' AND (del_flag = 0 OR del_flag IS NULL)`
-    )
-
-    const batchSeenPhones = new Set<string>()
-    const failRows: { rowNum: number, errors: string[] }[] = []
-    const validRows: any[] = []
-
-    // 逐行严格字典校验（未命中绝不设默认值）与手机号唯一标准校验
-    for (const rowItem of rowsToProcess) {
-      const { rowNum, data: row } = rowItem
-      const rowErrors: string[] = []
-
-      // 1. 专家姓名
-      const eiName = (row['专家姓名'] || row['eiName'] || '').trim()
-      if (!eiName) rowErrors.push('专家姓名不能为空')
-
-      // 2. 手机号（以手机号作为唯一标准，校验格式与重复性）
-      const phone = (row['手机号'] || row['phone'] || '').trim()
-      if (!phone) {
-        rowErrors.push('手机号不能为空')
-      } else if (!/^1\d{10}$/.test(phone)) {
-        rowErrors.push(`手机号【${phone}】格式不正确，须为11位数字`)
-      } else {
-        // 同批次内部查重
-        if (batchSeenPhones.has(phone)) {
-          rowErrors.push(`手机号【${phone}】重复`)
-        } else {
-          batchSeenPhones.add(phone)
-        }
-        // 数据库已存在查重
-        if (dbExistingPhones.has(phone)) {
-          rowErrors.push(`手机号【${phone}】重复`)
-        }
-      }
-
-      // 3. 身份证号
-      const idNumber = (row['专家身份证号'] || row['idNumber'] || '').trim()
-      if (!idNumber || idNumber.length < 15) {
-        rowErrors.push(`身份证号【${idNumber || '空'}】格式不正确`)
-      }
-
-      // 4. 是否退休与单位信息
-      const ifRetireStr = (row['是否退休'] || row['ifRetire'] || '').trim()
-      const ifRetire = ifRetireStr === '是' ? 1 : 0
-      const entName = (row['所属单位'] || row['entName'] || '').trim()
-      const entCode = (row['单位统一社会信用代码'] || row['entCode'] || '').trim()
-      if (ifRetire === 0) {
-        if (!entName) rowErrors.push('所属单位不能为空（若已退休请将“是否退休”填为“是”）')
-        if (!entCode) rowErrors.push('统一社会信用代码不能为空（若已退休请将“是否退休”填为“是”）')
-      }
-
-      // 5. 是否组长与性别
-      const leader = (row['是否组长'] || row['leader'] || '').trim() === '是' ? 1 : 2
-      const sex = (row['专家性别'] || row['sex'] || '').trim() === '女' ? 2 : 1
-
-      // 6. 申请方式
-      let applyWay = 3 // 默认为批量导入
-      const applyWayStr = (row['申请方式'] || row['applyWay'] || '').trim()
-      if (applyWayStr === '单位推荐') applyWay = 1
-      else if (applyWayStr === '自我推荐') applyWay = 2
-
-      // 7. 【所属地区】字典校验（未命中坚决不设默认值）
-      const areaText = (row['所属地区'] || row['areaText'] || '').trim()
-      let areaCode: string | null = null
-      let areaFullName: string | null = null
-      if (areaText) {
-        for (const prov of NATIVE_AREA_TREE) {
-          if (areaText === prov.name) {
-            areaCode = prov.majorPath || prov.code
-            areaFullName = prov.name
-            break
-          }
-          if (prov.children) {
-            for (const city of prov.children) {
-              if (areaText === `${prov.name}-${city.name}` || areaText === city.name) {
-                areaCode = city.majorPath || `${prov.code}-${city.code}`
-                areaFullName = `${prov.name}-${city.name}`
-                break
-              }
-            }
-          }
-          if (areaCode) break
-        }
-      }
-      if (!areaCode) {
-        rowErrors.push(`所属地区【${areaText || '空'}】未匹配系统区划字典（请按规范填写，如：内蒙古自治区-呼和浩特市）`)
-      }
-
-      // 8. 【所属专业】字典校验（未命中坚决不设默认值）
-      const majorText = (row['所属专业'] || row['major'] || '').trim()
-      const majorNames = majorText.split(/[,，]/).map(s => s.trim()).filter(Boolean)
-      const matchedMajors: any[] = []
-      if (majorNames.length === 0) {
-        rowErrors.push('所属专业不能为空')
-      } else {
-        for (const mName of majorNames) {
-          const found = dbMajors.find(m => m.major_name === mName)
-          if (found) {
-            matchedMajors.push(found)
-          } else {
-            rowErrors.push(`所属专业【${mName}】未匹配系统行业专业字典`)
-          }
-        }
-      }
-
-      // 9. 【职称】字典校验（未命中坚决不设默认值）
-      const rankText = (row['职称'] || row['rank'] || '').trim()
-      let matchedRank: any = null
-      if (!rankText) {
-        rowErrors.push('职称不能为空')
-      } else {
-        matchedRank = dbRanks.find(r => r.rank_name === rankText)
-        if (!matchedRank) {
-          if (['正高', '正高级', '正高级工程师'].includes(rankText)) {
-            matchedRank = dbRanks.find(r => r.rank_name === '正高' || r.rank_name === '正高级' || r.rank_name === '正高级工程师')
-          } else if (['高级', '副高', '高级工程师', '副高级'].includes(rankText)) {
-            matchedRank = dbRanks.find(r => r.rank_name === '高级' || r.rank_name === '高级工程师' || r.rank_name === '副高级')
-          } else if (['中级', '工程师', '中级工程师'].includes(rankText)) {
-            matchedRank = dbRanks.find(r => r.rank_name === '中级' || r.rank_name === '工程师')
-          }
-        }
-        if (!matchedRank) {
-          rowErrors.push(`职称【${rankText}】未匹配系统职称字典`)
-        }
-      }
-
-      // 10. 【学历】字典校验（未命中坚决不设默认值）
-      const degreeText = (row['学历'] || row['degree'] || '').trim()
-      let degreeId: string | null = null
-      if (!degreeText) {
-        rowErrors.push('学历不能为空')
-      } else {
-        if (degreeText === '博士' || degreeText === '博士研究生') degreeId = '16'
-        else if (degreeText === '硕士' || degreeText === '硕士研究生') degreeId = '15'
-        else if (degreeText === '本科' || degreeText === '大学本科') degreeId = '14'
-        else if (degreeText === '大专' || degreeText === '专科') degreeId = '17'
-        else if (degreeText === '中专' || degreeText === '中专及其他') degreeId = '18'
-        else {
-          const foundEdu = dbEduRows.find((e: any) => e.name === degreeText)
-          if (foundEdu) degreeId = foundEdu.id
-        }
-        if (!degreeId) {
-          rowErrors.push(`学历【${degreeText}】未匹配系统学历字典（可选：博士、硕士、本科、大专、中专）`)
-        }
-      }
-
-      // 11. 【所学专业】字典校验（未命中坚决不设默认值）
-      const studyMajorText = (row['所学专业'] || row['studyMajor'] || '').trim()
-      let studyMajorId: string | null = null
-      if (!studyMajorText) {
-        rowErrors.push('所学专业不能为空')
-      } else {
-        const foundStudy = dbLearnMajorRows.find((m: any) => m.name === studyMajorText)
-        if (foundStudy) {
-          studyMajorId = String(foundStudy.id)
-        } else {
-          rowErrors.push(`所学专业【${studyMajorText}】未匹配系统所学专业字典`)
-        }
-      }
-
-      // 校验结果分流
-      if (rowErrors.length > 0) {
-        failRows.push({ rowNum, errors: rowErrors })
-      } else {
-        validRows.push({
-          eiName,
-          sex,
-          phone,
-          idNumber,
-          entName,
-          entCode,
-          ifRetire,
-          leader,
-          applyWay,
-          areaCode,
-          areaText: areaFullName,
-          degreeId,
-          degreeName: DEGREE_DICT_MAP[degreeId!] || degreeText,
-          studyMajorId,
-          studyMajorName: studyMajorText || '地质资源与地质工程',
-          matchedMajors,
-          matchedRank
-        })
-      }
-    }
-
-    // 入库通过校验的行
-    let successCount = 0
-    for (const valid of validRows) {
-      const newId = Date.now().toString() + Math.floor(Math.random() * 1000)
-
-      await pool.query(
-        `INSERT INTO expert_info_base (
-          id, ei_name, sex, phone, account, password, id_number, ent_name, ent_code,
-          area_code, area_text, degree, degree_name, study_major, study_major_name, leader, if_retire, apply_way,
-          assess_score, assess_level, if_stop, if_leave, if_black, if_lock, if_perfect_info,
-          audit_state, source_type, insert_time, last_update_time
-        ) VALUES (
-          ?, ?, ?, ?, ?, 'z123456', ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          100, '甲', 0, 0, 0, 0, 0,
-          1, 2, NOW(), NOW()
-        )`,
-        [
-          newId, valid.eiName, valid.sex, valid.phone, valid.phone, valid.idNumber, valid.entName, valid.entCode,
-          valid.areaCode, valid.areaText, valid.degreeId, valid.degreeName, valid.studyMajorId, valid.studyMajorName, valid.leader, valid.ifRetire, valid.applyWay
-        ]
-      )
-
-      for (const m of valid.matchedMajors) {
-        const mId = Date.now().toString() + Math.floor(Math.random() * 1000)
-        await pool.query(
-          `INSERT INTO expert_info_major (
-            id, ei_id, major_code, rank_code, major_name, rank_name, insert_time
-          ) VALUES (?, ?, ?, ?, ?, ?, NOW())`,
-          [mId, newId, m.major_path || m.major_code, valid.matchedRank.id, m.major_name || '', valid.matchedRank.rank_name || '']
-        )
-      }
-
-      successCount++
-    }
-
-    // 汇总反馈信息（方案 A：容错部分导入，结构化返回统计与错误明细）
-    const totalCount = rowsToProcess.length
-    const failCount = failRows.length
-    const summaryMsg = `共检测到 ${totalCount} 条数据，成功导入 ${successCount} 条，校验失败 ${failCount} 条。`
-
-    return res.json(successResponse({
-      totalCount,
-      successCount,
-      failCount,
-      failList: failRows
-    }, summaryMsg))
+    return res.json(successResponse(result, summaryMsg))
   } catch (error: any) {
     console.error('导入专家失败:', error)
     res.status(500).json(errorResponse('导入专家异常: ' + error.message))
@@ -2539,7 +2228,12 @@ router.get('/expertInfoChange/detail/:id', async (req, res) => {
     )
 
     if (rows.length > 0) {
-      res.json(successResponse(rows[0]))
+      const row = rows[0]
+      res.json(successResponse({
+        ...row,
+        auditStateName: getLeaveAuditStateName(row.auditState),
+        leaveStateName: getLeaveStateName(row.leaveState)
+      }))
     } else {
       res.json(successResponse({
         id: String(id),
@@ -2561,66 +2255,17 @@ router.get('/expertInfoChange/detail/:id', async (req, res) => {
 
 
 
-// 12. 获取地区字典树 GET /etbApi/brace/braceDict/area/tree
-router.get('/braceDict/area/tree', (_req, res) => {
-  res.json(successResponse(NATIVE_AREA_TREE))
-})
-
-// 13. 获取专业全树 GET /etbApi/expert-system/braceMajor/majorAllTree (从数据库动态查询并构建树)
-router.get('/braceMajor/majorAllTree', async (req, res) => {
-  try {
-    const { majorName } = req.query
-    const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT 
-        CAST(id AS CHAR) as id,
-        CAST(IFNULL(parent_id, '0') AS CHAR) as parentId,
-        major_name as name,
-        IFNULL(major_code, 'A') as code,
-        IFNULL(custom_code, 'A') as customCode,
-        IFNULL(major_path, 'A') as majorPath,
-        IFNULL(grade, 0) as grade,
-        1 as sort,
-        IFNULL(major_status, 0) as majorStatus
-       FROM brace_major
-       ORDER BY grade ASC, CAST(id AS UNSIGNED) ASC, id ASC`
-    )
-
-    if (rows.length === 0) {
-      return res.json(successResponse(NATIVE_MAJOR_TREE))
-    }
-
-    // 构建两级树
-    const roots = rows.filter((r: any) => String(r.parentId) === '0' || String(r.parentId) === '')
-    const actualRoots = roots.length > 0 ? roots : rows.filter((r: any) => r.grade === 0)
-
-    const tree = actualRoots.map((root: any) => {
-      let children = rows.filter((r: any) => String(r.parentId) === String(root.id))
-      if (majorName) {
-        children = children.filter((c: any) => c.name && c.name.includes(String(majorName)))
-      }
-      return {
-        ...root,
-        children: children.length > 0 ? children : null
-      }
-    })
-
-    const filteredTree = majorName
-      ? tree.filter((t: any) => (t.name && t.name.includes(String(majorName))) || (t.children && t.children.length > 0))
-      : tree
-
-    res.json(successResponse(filteredTree))
-  } catch (error: any) {
-    res.status(500).json(errorResponse('获取专业树失败: ' + error.message))
-  }
-})
-
-
+// 注：braceDict/area/tree 与 braceMajor/* 路由已统一收敛至 dictTools.ts 单一权威实现，消除路由遮蔽
 
 // 15. 动态计算可用专家数 POST /etbApi/expert-system/expertInfoBase/chooseList
 router.post('/expertInfoBase/chooseList', async (req, res) => {
   try {
     const { ifLeader = false, majorAndAreaParamList = [] } = req.body
     const sizeList: number[] = []
+    const [majorLookup, areaLookup] = await Promise.all([
+      getMajorLookup({ onlyEnabled: true }),
+      getAreaLookup()
+    ])
 
     for (const item of majorAndAreaParamList) {
       const { majorCodeList = [], areaCodeList = [] } = item
@@ -2634,10 +2279,10 @@ router.post('/expertInfoBase/chooseList', async (req, res) => {
         whereClause += ' AND (e.leader = 2 OR e.leader = 0 OR e.leader IS NULL)'
       }
 
-      // 专业筛选：支持 major_code (如 A01/A-A01)、专业名称及所学专业匹配
+      // 专业筛选：实时查库支持 major_code (如 A01/A-A01)、专业名称及所学专业匹配
       if (majorCodeList.length > 0 && majorCodeList[0]) {
         const mKey = String(majorCodeList[0]).trim()
-        const mInfo = MAJOR_DICT_MAP[mKey]
+        const mInfo = majorLookup.get(mKey)
         const shortMajor = mInfo?.shortCode || (mKey.includes('-') ? mKey.split('-').pop() : mKey) || mKey
         const majorName = mInfo?.name || mKey
 
@@ -2645,13 +2290,13 @@ router.post('/expertInfoBase/chooseList', async (req, res) => {
         params.push(mKey, shortMajor, `%${shortMajor}%`, majorName, `%${majorName}%`, `%${majorName}%`)
       }
 
-      // 地区筛选：支持单选或多选盟市 (如 A-A01, A01, 呼和浩特市)
+      // 地区筛选：实时查库支持单选或多选盟市 (如 A-A01, A01, 呼和浩特市)
       if (areaCodeList.length > 0 && areaCodeList[0]) {
         const areaOrs: string[] = []
         for (const aKey of areaCodeList) {
           if (!aKey) continue
           const cleanA = String(aKey).trim()
-          const aInfo = AREA_DICT_MAP[cleanA]
+          const aInfo = areaLookup.get(cleanA)
           const shortArea = aInfo?.shortCode || (cleanA.includes('-') ? cleanA.split('-').pop() : cleanA) || cleanA
           const cityName = aInfo?.name || cleanA
 
@@ -2670,7 +2315,7 @@ router.post('/expertInfoBase/chooseList', async (req, res) => {
          WHERE ${whereClause}`,
         params
       )
-      sizeList.push(rows[0]?.total || 0)
+      sizeList.push(Number(rows[0]?.total || 0))
     }
 
     res.json(successResponse({
@@ -2748,7 +2393,12 @@ router.get('/assessRecord/:id', async (req, res) => {
       [id, id]
     )
     if (rows.length > 0) {
-      res.json(successResponse(rows[0]))
+      const row = rows[0]
+      res.json(successResponse({
+        ...row,
+        auditStateName: getLeaveAuditStateName(row.auditState),
+        leaveStateName: getLeaveStateName(row.leaveState)
+      }))
     } else {
       res.json(successResponse(null))
     }
@@ -2782,34 +2432,7 @@ router.put('/assessRecord', async (req, res) => {
   }
 })
 
-// 原生支持 PUT /expertInfoLeave/audit
-router.put('/expertInfoLeave/audit', requireRoles('zjgly', 'IdentityRole_36'), async (req, res) => {
-  try {
-    const { id, auditState } = req.body
-    await pool.query(
-      `UPDATE expert_info_leave SET audit_state = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?`,
-      [auditState, String(id)]
-    )
-    let affectedCount = 0
-    if (auditState === 1) {
-      await pool.query(
-        `UPDATE expert_info_base b
-         JOIN expert_info_leave l ON b.id = l.ei_id
-         SET b.if_leave = 1
-         WHERE CAST(l.id AS CHAR) = ?`,
-        [String(id)]
-      )
-      const syncResult = await syncAvoidanceByLeave(id)
-      affectedCount = syncResult.affectedCount
-    }
-    const tip = auditState === 1
-      ? `请假审批通过并置为休假状态${affectedCount > 0 ? `，已自动同步回避 ${affectedCount} 个中签项目席位并初始化补抽` : ''}`
-      : '请假审批已驳回'
-    res.json(successResponse({ success: true, affectedCount }, tip))
-  } catch (error: any) {
-    res.status(500).json(errorResponse(error.message))
-  }
-})
+// PUT /expertInfoLeave/audit 已与 POST /expertInfoLeave/audit 合并为 handleAuditLeave
 
 // 17.1 系统配置接口 (对齐 SysConfigController)
 router.get('/sysConfig/getInfo', async (_req, res) => {
@@ -3109,107 +2732,7 @@ router.get('/studyTrainRecord/page', async (_req, res) => {
 })
 
 
-// 18. 专业关联职称配置 POST /etbApi/expert-system/braceMajor/majorToRanks
-router.post('/braceMajor/majorToRanks', async (req, res) => {
-  try {
-    const { majorId, rankIds = [] } = req.body
-    if (!majorId) {
-      return res.status(400).json(errorResponse('缺少专业ID'))
-    }
-
-    // 先删除原有绑定
-    await pool.query('DELETE FROM brace_major_rank WHERE CAST(brace_major_id AS CHAR) = ?', [String(majorId)])
-
-    // 重新插入绑定关系
-    for (const rId of rankIds) {
-      await pool.query(
-        'INSERT INTO brace_major_rank (brace_major_id, brace_rank_id, insert_time) VALUES (?, ?, NOW())',
-        [String(majorId), String(rId)]
-      )
-    }
-
-    res.json(successResponse(null, '操作成功!'))
-  } catch (error: any) {
-    console.error('保存专业职称关联失败:', error)
-    res.status(500).json(errorResponse('保存专业职称关联失败: ' + error.message))
-  }
-})
-
-// 19. 添加或修改专业分类/子级 POST /etbApi/expert-system/braceMajor/save
-router.post('/braceMajor/save', async (req, res) => {
-  try {
-    const { id, parentId = '0', name, sort = 1, grade = 0 } = req.body
-    if (!name) {
-      return res.status(400).json(errorResponse('专业名称不能为空'))
-    }
-
-    if (id) {
-      await pool.query(
-        'UPDATE brace_major SET major_name = ?, sort = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?',
-        [name, Number(sort) || 1, String(id)]
-      )
-      res.json(successResponse({ id }, '更新专业成功'))
-    } else {
-      const newId = Date.now().toString()
-      await pool.query(
-        'INSERT INTO brace_major (id, parent_id, major_name, sort, grade, major_status, insert_time) VALUES (?, ?, ?, ?, ?, 0, NOW())',
-        [newId, String(parentId), name, Number(sort) || 1, grade]
-      )
-      res.json(successResponse({ id: newId }, '添加专业成功'))
-    }
-  } catch (error: any) {
-    res.status(500).json(errorResponse('保存专业失败: ' + error.message))
-  }
-})
-
-// 20. 删除专业 POST /etbApi/expert-system/braceMajor/delete
-router.post('/braceMajor/delete', async (req, res) => {
-  try {
-    const { id } = req.body
-    if (!id) return res.status(400).json(errorResponse('缺少专业ID'))
-
-    await pool.query('DELETE FROM brace_major WHERE CAST(id AS CHAR) = ? OR CAST(parent_id AS CHAR) = ?', [String(id), String(id)])
-    res.json(successResponse({ success: true }, '删除专业成功'))
-  } catch (error: any) {
-    res.status(500).json(errorResponse('删除专业失败: ' + error.message))
-  }
-})
-
-// 21. 专业启用/禁用切换 POST /etbApi/expert-system/braceMajor/toggleStatus
-router.post('/braceMajor/toggleStatus', async (req, res) => {
-  try {
-    const { id, status } = req.body
-    if (!id) return res.status(400).json(errorResponse('缺少专业ID'))
-
-    // 状态值定义：0 为启用，1 为禁用。前端传 status: true(启用) => 0，false(禁用) => 1
-    const majorStatus = (status === true || status === 1 || status === 'true') ? 0 : 1
-
-    // 分级处理：检查当前专业节点是一级还是二级
-    const [nodeRows] = await pool.query<RowDataPacket[]>(
-      'SELECT grade, parent_id FROM brace_major WHERE CAST(id AS CHAR) = ?',
-      [String(id)]
-    )
-    const isRoot = nodeRows.length > 0 && (nodeRows[0].grade === 0 || String(nodeRows[0].parent_id) === '0' || String(nodeRows[0].parent_id) === '')
-
-    if (isRoot) {
-      // 一级专业：级联禁用/启用自身及下属所有二级专业
-      await pool.query(
-        'UPDATE brace_major SET major_status = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ? OR CAST(parent_id AS CHAR) = ?',
-        [majorStatus, String(id), String(id)]
-      )
-    } else {
-      // 二级专业：仅更新自身
-      await pool.query(
-        'UPDATE brace_major SET major_status = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?',
-        [majorStatus, String(id)]
-      )
-    }
-
-    res.json(successResponse({ success: true, majorStatus, isRoot }, '状态更新成功'))
-  } catch (error: any) {
-    res.status(500).json(errorResponse('状态切换失败: ' + error.message))
-  }
-})
+// 注：braceMajor/majorToRanks、save、delete、toggleStatus 已统一收敛至 dictTools.ts 单一权威实现
 
 export default router
 

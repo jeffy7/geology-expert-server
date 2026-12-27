@@ -2,59 +2,40 @@ import { Router } from 'express'
 import { pool } from '../config/db'
 import { successResponse, errorResponse } from '../types'
 import type { RowDataPacket } from 'mysql2'
+import {
+  getAreaTree,
+  getCommonDictList,
+  getCommonDictTree,
+  getEduList,
+  getLearnMajorList,
+  getMajorTree,
+  getRanks,
+  invalidateDictCache
+} from '../services/dictService'
+import { nextExtractId } from '../services/extractService'
 
 const router = Router()
 
-import { NATIVE_AREA_TREE, NATIVE_MAJOR_TREE } from '../constants/nativeDictionaries'
-
-// 0. 地区字典树 GET /etbApi/brace/braceDict/area/tree (1:1 对齐内蒙古12盟市)
-router.get('/braceDict/area/tree', (_req, res) => {
-  res.json(successResponse(NATIVE_AREA_TREE))
+// 0. 地区字典树 GET /etbApi/brace/braceDict/area/tree (实时查 DB)
+router.get('/braceDict/area/tree', async (_req, res) => {
+  try {
+    const tree = await getAreaTree()
+    res.json(successResponse(tree))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('获取地区字典树失败: ' + error.message))
+  }
 })
 
-// 1. 专家专业全息树 GET /etbApi/expert-system/braceMajor/majorAllTree (从数据库动态查询并构建两级树)
+// 1. 专家专业全息树 GET /etbApi/expert-system/braceMajor/majorAllTree (单一权威实现，过滤 del_flag=0，支持 onlyEnabled=1)
 router.get('/braceMajor/majorAllTree', async (req, res) => {
   try {
-    const { majorName } = req.query
-    const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT 
-        CAST(id AS CHAR) as id,
-        CAST(IFNULL(parent_id, '0') AS CHAR) as parentId,
-        major_name as name,
-        IFNULL(major_code, 'A') as code,
-        IFNULL(custom_code, 'A') as customCode,
-        IFNULL(major_path, 'A') as majorPath,
-        IFNULL(grade, 0) as grade,
-        1 as sort,
-        IFNULL(major_status, 0) as majorStatus
-       FROM brace_major
-       ORDER BY grade ASC, CAST(id AS UNSIGNED) ASC, id ASC`
-    )
-
-    if (rows.length === 0) {
-      return res.json(successResponse(NATIVE_MAJOR_TREE))
-    }
-
-    // 构建两级树
-    const roots = rows.filter(r => String(r.parentId) === '0' || String(r.parentId) === '')
-    const actualRoots = roots.length > 0 ? roots : rows.filter(r => r.grade === 0)
-
-    const tree = actualRoots.map((root: any) => {
-      let children = rows.filter((r: any) => String(r.parentId) === String(root.id))
-      if (majorName) {
-        children = children.filter((c: any) => c.name && c.name.includes(String(majorName)))
-      }
-      return {
-        ...root,
-        children: children.length > 0 ? children : null
-      }
+    const { majorName, onlyEnabled } = req.query
+    const onlyEnabledFlag = onlyEnabled === '1' || onlyEnabled === 'true'
+    const tree = await getMajorTree({
+      onlyEnabled: onlyEnabledFlag,
+      majorName: majorName ? String(majorName) : undefined
     })
-
-    const filteredTree = majorName
-      ? tree.filter((t: any) => (t.name && t.name.includes(String(majorName))) || (t.children && t.children.length > 0))
-      : tree
-
-    res.json(successResponse(filteredTree))
+    res.json(successResponse(tree))
   } catch (error: any) {
     res.status(500).json(errorResponse('获取专业树失败: ' + error.message))
   }
@@ -63,38 +44,272 @@ router.get('/braceMajor/majorAllTree', async (req, res) => {
 // 1.1 保存专家专业 POST /etbApi/expert-system/braceMajor/save
 router.post('/braceMajor/save', async (req, res) => {
   try {
-    const { id, name, code, parentId, grade } = req.body
-    if (!name) return res.status(400).json(errorResponse('专业名称不能为空'))
+    const { id, name, majorName, code, majorCode, parentId, grade, sort } = req.body
+    const finalName = String(majorName ?? name ?? '').trim()
+    const rawCode = String(majorCode ?? code ?? '').trim()
+    if (!finalName) return res.status(400).json(errorResponse('专业名称不能为空', 400))
 
     if (id) {
-      await pool.query(
-        `UPDATE brace_major SET major_name = ?, major_code = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?`,
-        [name, code || 'A', String(id)]
+      const [existingRows] = await pool.query<RowDataPacket[]>(
+        `SELECT CAST(id AS CHAR) as id, CAST(IFNULL(parent_id, '0') AS CHAR) as parentId,
+                major_code as majorCode, major_path as majorPath, IFNULL(grade, 1) as grade, IFNULL(sort, 1) as sort
+         FROM brace_major
+         WHERE CAST(id AS CHAR) = ? AND (del_flag = 0 OR del_flag IS NULL)
+         LIMIT 1`,
+        [String(id)]
       )
-      res.json(successResponse({ success: true }, '专家专业更新成功'))
-    } else {
-      const newId = Date.now().toString()
+      if (existingRows.length === 0) {
+        return res.status(404).json(errorResponse('专业节点不存在', 404))
+      }
+      const existing = existingRows[0]
+      const nextCode = rawCode || String(existing.majorCode || 'A')
+      if (rawCode && rawCode !== existing.majorCode) {
+        const [dupRows] = await pool.query<RowDataPacket[]>(
+          `SELECT id FROM brace_major
+           WHERE CAST(IFNULL(parent_id, '0') AS CHAR) = ? AND major_code = ?
+             AND CAST(id AS CHAR) != ? AND (del_flag = 0 OR del_flag IS NULL)
+           LIMIT 1`,
+          [String(existing.parentId), rawCode, String(id)]
+        )
+        if (dupRows.length > 0) {
+          return res.status(400).json(errorResponse(`专业编码【${rawCode}】在同级中已存在`, 400))
+        }
+      }
+      let nextPath = String(existing.majorPath || nextCode)
+      if (Number(existing.grade) === 1) {
+        const [pRows] = await pool.query<RowDataPacket[]>(
+          `SELECT major_path as majorPath, major_code as majorCode FROM brace_major WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+          [String(existing.parentId)]
+        )
+        const pPath = String(pRows[0]?.majorPath || pRows[0]?.majorCode || 'A')
+        nextPath = `${pPath}-${nextCode}`
+      } else {
+        nextPath = nextCode
+      }
+      const nextSort = sort !== undefined && sort !== null ? Number(sort) || 1 : Number(existing.sort || 1)
       await pool.query(
-        `INSERT INTO brace_major (id, major_name, major_code, custom_code, major_path, grade, parent_id, major_status, insert_time)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, NOW())`,
-        [newId, name, code || 'A09', code || 'A09', code || 'A09', grade || 1, parentId || '1']
+        `UPDATE brace_major
+         SET major_name = ?, major_code = ?, custom_code = ?, major_path = ?, sort = ?, last_update_time = NOW()
+         WHERE CAST(id AS CHAR) = ?`,
+        [finalName, nextCode, nextCode, nextPath, nextSort, String(id)]
       )
-      res.json(successResponse({ success: true, id: newId }, '专家专业新增成功'))
+      invalidateDictCache('major')
+      return res.json(successResponse({
+        id: String(id),
+        majorName: finalName,
+        majorCode: nextCode,
+        customCode: nextCode,
+        majorPath: nextPath,
+        grade: Number(existing.grade),
+        parentId: String(existing.parentId),
+        sort: nextSort
+      }, '专家专业更新成功'))
     }
+
+    // 新增专业
+    const pId = parentId !== undefined && parentId !== null && String(parentId).trim() !== ''
+      ? String(parentId).trim()
+      : (Number(grade) === 0 ? '0' : '1')
+    const finalGrade = pId === '0' ? 0 : (grade !== undefined && grade !== null ? Number(grade) : 1)
+    const finalSort = sort !== undefined && sort !== null ? Number(sort) || 1 : 1
+
+    let parentPath = 'A'
+    if (finalGrade === 1) {
+      const [pRows] = await pool.query<RowDataPacket[]>(
+        `SELECT major_path as majorPath, major_code as majorCode FROM brace_major WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+        [pId]
+      )
+      if (pRows.length > 0) {
+        parentPath = String(pRows[0].majorPath || pRows[0].majorCode || 'A')
+      }
+    }
+
+    let finalCode = rawCode
+    if (finalGrade === 1) {
+      if (finalCode) {
+        const [dupRows] = await pool.query<RowDataPacket[]>(
+          `SELECT id FROM brace_major
+           WHERE CAST(IFNULL(parent_id, '0') AS CHAR) = ? AND major_code = ?
+             AND (del_flag = 0 OR del_flag IS NULL)
+           LIMIT 1`,
+          [pId, finalCode]
+        )
+        if (dupRows.length > 0) {
+          return res.status(400).json(errorResponse(`专业编码【${finalCode}】在同级中已存在`, 400))
+        }
+      } else {
+        const [codeRows] = await pool.query<RowDataPacket[]>(
+          `SELECT major_code as majorCode FROM brace_major WHERE major_code REGEXP '^A[0-9]+$'`
+        )
+        let maxNum = 0
+        for (const r of codeRows) {
+          const m = /^A(\d+)$/.exec(String(r.majorCode || ''))
+          if (m) {
+            const num = parseInt(m[1], 10)
+            if (num > maxNum) maxNum = num
+          }
+        }
+        const nextNum = maxNum + 1
+        finalCode = `A${String(nextNum).padStart(2, '0')}`
+      }
+    } else if (!finalCode) {
+      finalCode = 'A'
+    }
+
+    const finalPath = finalGrade === 1 ? `${parentPath}-${finalCode}` : finalCode
+    const newId = nextExtractId()
+
+    await pool.query(
+      `INSERT INTO brace_major (id, major_name, major_code, custom_code, major_path, grade, parent_id, major_status, sort, del_flag, insert_time, last_update_time)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, b'0', NOW(), NOW())`,
+      [newId, finalName, finalCode, finalCode, finalPath, finalGrade, pId, finalSort]
+    )
+
+    // 新增 grade=1 专业成功后，自动在 brace_major_rank 中为当前所有启用职称写入默认绑定
+    if (finalGrade === 1) {
+      const enabledRanks = await getRanks({ onlyEnabled: true })
+      for (const rk of enabledRanks) {
+        await pool.query(
+          `INSERT INTO brace_major_rank (brace_major_id, brace_rank_id, insert_time) VALUES (?, ?, NOW())`,
+          [newId, rk.id]
+        )
+      }
+    }
+
+    invalidateDictCache('major')
+    res.json(successResponse({
+      id: newId,
+      majorName: finalName,
+      name: finalName,
+      majorCode: finalCode,
+      code: finalCode,
+      customCode: finalCode,
+      majorPath: finalPath,
+      grade: finalGrade,
+      majorStatus: 0,
+      parentId: pId,
+      sort: finalSort
+    }, '专家专业新增成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('保存专业失败: ' + error.message))
   }
 })
 
-// 1.2 删除专家专业 POST /etbApi/expert-system/braceMajor/delete
+// 1.2 删除专家专业 POST /etbApi/expert-system/braceMajor/delete (逻辑删除 + 引用防护)
 router.post('/braceMajor/delete', async (req, res) => {
   try {
     const { id } = req.body
-    if (!id) return res.status(400).json(errorResponse('缺少专业ID'))
-    await pool.query(`DELETE FROM brace_major WHERE CAST(id AS CHAR) = ?`, [String(id)])
+    if (!id) return res.status(400).json(errorResponse('缺少专业ID', 400))
+
+    const [nodeRows] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as id, major_name as majorName, major_code as majorCode, major_path as majorPath
+       FROM brace_major
+       WHERE CAST(id AS CHAR) = ? AND (del_flag = 0 OR del_flag IS NULL)
+       LIMIT 1`,
+      [String(id)]
+    )
+    if (nodeRows.length === 0) {
+      return res.status(404).json(errorResponse('专业节点不存在或已删除', 404))
+    }
+    const node = nodeRows[0]
+
+    const [childRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) as cnt FROM brace_major WHERE CAST(parent_id AS CHAR) = ? AND (del_flag = 0 OR del_flag IS NULL)`,
+      [String(id)]
+    )
+    if (Number(childRows[0]?.cnt || 0) > 0) {
+      return res.status(400).json(errorResponse('该专业分类下存在未删除的子专业，请先处理子专业后再删除', 400))
+    }
+
+    const [expertRefRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) as cnt
+       FROM expert_info_major m
+       INNER JOIN expert_info_base b ON m.ei_id = b.id
+       WHERE (b.del_flag = 0 OR b.del_flag IS NULL)
+         AND (m.major_code = ? OR m.major_code = ? OR CAST(m.major_code AS CHAR) = ?)`,
+      [String(node.majorPath || ''), String(node.majorCode || ''), String(id)]
+    )
+    if (Number(expertRefRows[0]?.cnt || 0) > 0) {
+      return res.status(400).json(errorResponse(`专业【${node.majorName}】已被 ${expertRefRows[0].cnt} 条在库专家记录引用，不允许删除`, 400))
+    }
+
+    const [ruleRefRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) as cnt
+       FROM extract_rule_condition
+       WHERE (del_flag = 0 OR del_flag IS NULL)
+         AND (extract_major_codes LIKE ? OR extract_major_codes LIKE ?)`,
+      [`%${node.majorPath || node.majorCode}%`, `%${node.majorCode || id}%`]
+    )
+    if (Number(ruleRefRows[0]?.cnt || 0) > 0) {
+      return res.status(400).json(errorResponse(`专业【${node.majorName}】已被抽取规则引用，不允许删除`, 400))
+    }
+
+    await pool.query(
+      `UPDATE brace_major SET del_flag = b'1', last_update_time = NOW() WHERE CAST(id AS CHAR) = ?`,
+      [String(id)]
+    )
+    invalidateDictCache('major')
     res.json(successResponse({ success: true }, '专家专业删除成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('删除专业失败: ' + error.message))
+  }
+})
+
+// 1.3 专业关联职称配置 POST /etbApi/expert-system/braceMajor/majorToRanks
+router.post('/braceMajor/majorToRanks', async (req, res) => {
+  try {
+    const { majorId, rankIds = [] } = req.body
+    if (!majorId) {
+      return res.status(400).json(errorResponse('缺少专业ID', 400))
+    }
+
+    await pool.query('DELETE FROM brace_major_rank WHERE CAST(brace_major_id AS CHAR) = ?', [String(majorId)])
+    for (const rId of rankIds) {
+      await pool.query(
+        'INSERT INTO brace_major_rank (brace_major_id, brace_rank_id, insert_time) VALUES (?, ?, NOW())',
+        [String(majorId), String(rId)]
+      )
+    }
+
+    invalidateDictCache('major')
+    res.json(successResponse(null, '操作成功!'))
+  } catch (error: any) {
+    console.error('保存专业职称关联失败:', error)
+    res.status(500).json(errorResponse('保存专业职称关联失败: ' + error.message))
+  }
+})
+
+// 1.4 专业启用/禁用切换 POST /etbApi/expert-system/braceMajor/toggleStatus
+router.post('/braceMajor/toggleStatus', async (req, res) => {
+  try {
+    const { id, status } = req.body
+    if (!id) return res.status(400).json(errorResponse('缺少专业ID', 400))
+
+    // 状态值定义：0 为启用，1 为禁用。前端传 status: true(启用) => 0，false(禁用) => 1
+    const majorStatus = (status === true || status === 1 || status === 'true') ? 0 : 1
+
+    const [nodeRows] = await pool.query<RowDataPacket[]>(
+      'SELECT grade, parent_id FROM brace_major WHERE CAST(id AS CHAR) = ? AND (del_flag = 0 OR del_flag IS NULL)',
+      [String(id)]
+    )
+    const isRoot = nodeRows.length > 0 && (nodeRows[0].grade === 0 || String(nodeRows[0].parent_id) === '0' || String(nodeRows[0].parent_id) === '')
+
+    if (isRoot) {
+      await pool.query(
+        'UPDATE brace_major SET major_status = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ? OR CAST(parent_id AS CHAR) = ?',
+        [majorStatus, String(id), String(id)]
+      )
+    } else {
+      await pool.query(
+        'UPDATE brace_major SET major_status = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?',
+        [majorStatus, String(id)]
+      )
+    }
+
+    invalidateDictCache('major')
+    res.json(successResponse({ success: true, majorStatus, isRoot }, '状态更新成功'))
+  } catch (error: any) {
+    res.status(500).json(errorResponse('状态切换失败: ' + error.message))
   }
 })
 
@@ -186,13 +401,15 @@ router.post('/braceRank/save', async (req, res) => {
         `UPDATE brace_rank SET rank_name = ?, rank_weight = ?, rank_status = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?`,
         [rankName, Number(rankWeight), rankStatus, String(id)]
       )
+      invalidateDictCache('rank')
       res.json(successResponse({ success: true }, '职称更新成功'))
     } else {
-      const newId = Date.now().toString()
+      const newId = nextExtractId()
       await pool.query(
         `INSERT INTO brace_rank (id, rank_name, rank_weight, rank_status, insert_time) VALUES (?, ?, ?, ?, NOW())`,
         [newId, rankName, Number(rankWeight), rankStatus]
       )
+      invalidateDictCache('rank')
       res.json(successResponse({ success: true, id: newId }, '职称新增成功'))
     }
   } catch (error: any) {
@@ -207,18 +424,33 @@ router.post('/braceRank/toggleStatus', async (req, res) => {
     if (!id) return res.status(400).json(errorResponse('缺少职称ID'))
     const rankStatus = (status === true || status === 1 || status === '1') ? 1 : 0
     await pool.query('UPDATE brace_rank SET rank_status = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?', [rankStatus, String(id)])
+    invalidateDictCache('rank')
     res.json(successResponse({ success: true }, '状态更新成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('状态切换失败: ' + error.message))
   }
 })
 
-// 2.3 删除专家职称 POST /etbApi/expert-system/braceRank/delete
+// 2.3 删除专家职称 POST /etbApi/expert-system/braceRank/delete (带引用防护)
 router.post('/braceRank/delete', async (req, res) => {
   try {
     const { id } = req.body
-    if (!id) return res.status(400).json(errorResponse('缺少职称ID'))
+    if (!id) return res.status(400).json(errorResponse('缺少职称ID', 400))
+
+    const [refRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) as cnt
+       FROM expert_info_major m
+       INNER JOIN expert_info_base b ON m.ei_id = b.id
+       WHERE (b.del_flag = 0 OR b.del_flag IS NULL) AND CAST(m.rank_code AS CHAR) = ?`,
+      [String(id)]
+    )
+    if (Number(refRows[0]?.cnt || 0) > 0) {
+      return res.status(400).json(errorResponse(`该职称已被 ${refRows[0].cnt} 条在库专家记录引用，不允许删除`, 400))
+    }
+
+    await pool.query(`DELETE FROM brace_major_rank WHERE CAST(brace_rank_id AS CHAR) = ?`, [String(id)])
     await pool.query(`DELETE FROM brace_rank WHERE CAST(id AS CHAR) = ?`, [String(id)])
+    invalidateDictCache('rank')
     res.json(successResponse({ success: true }, '职称删除成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('删除职称失败: ' + error.message))
@@ -229,19 +461,21 @@ router.post('/braceRank/delete', async (req, res) => {
 router.get('/braceDict/learn_major/tree', async (req, res) => {
   try {
     const { name } = req.query
-    const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT CAST(id AS CHAR) as id, name, grade, IFNULL(status, 1) as majorStatus, CAST(parent_id AS CHAR) as parentId
-       FROM brace_dict
-       WHERE type = 'learn_major' AND (del_flag = 0 OR del_flag IS NULL)
-       ORDER BY sort_no ASC, id ASC`
-    )
+    const rows = await getLearnMajorList({ onlyEnabled: false })
 
     // 构建两级树
     const topList: any[] = []
     const subMap: Record<string, any[]> = {}
 
     for (const r of rows) {
-      const item = { ...r, children: [] }
+      const item = {
+        id: r.id,
+        name: r.name,
+        grade: r.grade,
+        majorStatus: r.status,
+        parentId: r.parentId,
+        children: [] as any[]
+      }
       if (!r.parentId || r.parentId === '0') {
         topList.push(item)
       } else {
@@ -256,7 +490,6 @@ router.get('/braceDict/learn_major/tree', async (req, res) => {
       }
     }
 
-    // 若有搜索关键字过滤
     if (name) {
       const kw = String(name).trim()
       const filtered = topList.filter(item => {
@@ -284,18 +517,20 @@ router.post('/braceDict/learn_major/save', async (req, res) => {
         `UPDATE brace_dict SET name = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ? AND type = 'learn_major'`,
         [name.trim(), String(id)]
       )
+      invalidateDictCache('dict')
       return res.json(successResponse({ success: true }, '修改专业成功'))
     }
 
-    const newId = String(Date.now())
+    const newId = nextExtractId()
     const pId = parentId ? String(parentId) : '0'
     const grade = pId !== '0' ? 1 : 0
     await pool.query(
-      `INSERT INTO brace_dict (id, type, name, grade, status, parent_id, sort_no, insert_time)
-       VALUES (?, 'learn_major', ?, ?, 1, ?, 1, NOW())`,
+      `INSERT INTO brace_dict (id, type, name, grade, status, parent_id, sort_no, del_flag, insert_time)
+       VALUES (?, 'learn_major', ?, ?, 1, ?, 1, 0, NOW())`,
       [newId, name.trim(), grade, pId]
     )
 
+    invalidateDictCache('dict')
     res.json(successResponse({ success: true, id: newId }, '添加专业成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('保存所学专业失败: ' + error.message))
@@ -313,6 +548,7 @@ router.post('/braceDict/learn_major/toggleStatus', async (req, res) => {
       `UPDATE brace_dict SET status = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ? AND type = 'learn_major'`,
       [newStatus, String(id)]
     )
+    invalidateDictCache('dict')
     res.json(successResponse({ success: true }, '状态更新成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('状态切换失败: ' + error.message))
@@ -330,6 +566,7 @@ router.post('/braceDict/learn_major/delete', async (req, res) => {
        WHERE type = 'learn_major' AND (CAST(id AS CHAR) = ? OR CAST(parent_id AS CHAR) = ?)`,
       [String(id), String(id)]
     )
+    invalidateDictCache('dict')
     res.json(successResponse({ success: true }, '删除专长成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('删除专长失败: ' + error.message))
@@ -339,13 +576,14 @@ router.post('/braceDict/learn_major/delete', async (req, res) => {
 // 4. 专家学历字典列表 GET /etbApi/brace/braceDict/edu/list (对接真实 MySQL brace_dict)
 router.get('/braceDict/edu/list', async (_req, res) => {
   try {
-    const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT CAST(id AS CHAR) as id, name, IFNULL(status, 1) as status, sort_no as sort
-       FROM brace_dict
-       WHERE type = 'edu' AND (del_flag = 0 OR del_flag IS NULL)
-       ORDER BY sort_no ASC, id ASC`
-    )
-    res.json(successResponse(rows))
+    const rows = await getEduList({ onlyEnabled: false })
+    res.json(successResponse(rows.map(r => ({
+      id: r.id,
+      name: r.name,
+      code: r.code,
+      status: r.status,
+      sort: r.sort
+    }))))
   } catch (error: any) {
     res.status(500).json(errorResponse('获取学历列表失败: ' + error.message))
   }
@@ -363,19 +601,21 @@ router.post('/braceDict/edu/save', async (req, res) => {
          WHERE CAST(id AS CHAR) = ? AND type = 'edu'`,
         [name.trim(), status !== undefined ? (status ? 1 : 0) : null, String(id)]
       )
+      invalidateDictCache('dict')
       return res.json(successResponse({ success: true }, '学历修改成功'))
     }
 
-    const newId = String(Date.now())
+    const newId = nextExtractId()
     const [countRows] = await pool.query<RowDataPacket[]>(
       `SELECT COUNT(*) as cnt FROM brace_dict WHERE type = 'edu'`
     )
     const nextSort = Number(countRows[0]?.cnt || 0) + 1
     await pool.query(
-      `INSERT INTO brace_dict (id, type, name, status, sort_no, insert_time)
-       VALUES (?, 'edu', ?, ?, ?, NOW())`,
+      `INSERT INTO brace_dict (id, type, name, status, sort_no, del_flag, insert_time)
+       VALUES (?, 'edu', ?, ?, ?, 0, NOW())`,
       [newId, name.trim(), status !== undefined ? (status ? 1 : 0) : 1, nextSort]
     )
+    invalidateDictCache('dict')
     res.json(successResponse({ id: newId, name: name.trim(), status: 1, sort: nextSort }, '学历添加成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('保存学历失败: ' + error.message))
@@ -393,6 +633,7 @@ router.post('/braceDict/edu/delete', async (req, res) => {
        WHERE CAST(id AS CHAR) = ? AND type = 'edu'`,
       [String(id)]
     )
+    invalidateDictCache('dict')
     res.json(successResponse({ success: true }, '学历删除成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('删除学历失败: ' + error.message))
@@ -411,24 +652,29 @@ router.post('/braceDict/edu/toggleStatus', async (req, res) => {
        WHERE CAST(id AS CHAR) = ? AND type = 'edu'`,
       [newStatus, String(id)]
     )
+    invalidateDictCache('dict')
     res.json(successResponse({ success: true }, '学历状态更新成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('切换学历状态失败: ' + error.message))
   }
 })
 
-// 4.9 原生项目字典列表查询 GET /etbApi/brace/braceDict/list?parentId=xxx (对接真实 MySQL brace_dict)
+// 4.9 原生项目字典列表查询 GET /etbApi/brace/braceDict/list?parentCode=xxx&parentId=xxx (仅返回 status=1 AND del_flag=0)
 router.get('/braceDict/list', async (req, res) => {
   try {
-    const parentId = String(req.query.parentId || '')
-    const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT CAST(id AS CHAR) as id, type, name, code, CAST(parent_id AS CHAR) as parentId, IFNULL(status, 1) as status
-       FROM brace_dict
-       WHERE CAST(parent_id AS CHAR) = ? AND (del_flag = 0 OR del_flag IS NULL)
-       ORDER BY sort_no ASC, id ASC`,
-      [parentId]
-    )
-    res.json(successResponse(rows))
+    const parentCode = req.query.parentCode ? String(req.query.parentCode).trim() : undefined
+    const parentId = req.query.parentId ? String(req.query.parentId).trim() : undefined
+    const rows = await getCommonDictList({ parentCode, parentId, onlyEnabled: true })
+    res.json(successResponse(rows.map(r => ({
+      id: r.id,
+      parentId: r.parentId,
+      type: r.type,
+      name: r.name,
+      code: r.code,
+      path: r.path,
+      sort: r.sort,
+      status: r.status
+    }))))
   } catch (error: any) {
     res.status(500).json(errorResponse('获取字典列表失败: ' + error.message))
   }
@@ -437,75 +683,181 @@ router.get('/braceDict/list', async (req, res) => {
 // 5. 项目字典树 GET /etbApi/brace/braceDict/tree (对接真实 MySQL brace_dict)
 router.get('/braceDict/tree', async (_req, res) => {
   try {
-    const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT CAST(id AS CHAR) as id, name, code, CAST(parent_id AS CHAR) as parentId, grade, IFNULL(status, 1) as status, sort_no
-       FROM brace_dict
-       WHERE type = 'common' AND (del_flag = 0 OR del_flag IS NULL)
-       ORDER BY sort_no ASC, id ASC`
-    )
-
-    const rootNodes: any[] = []
-    const childMap: Record<string, any[]> = {}
-
-    for (const r of rows) {
-      const item = { ...r, children: [] }
-      if (!r.parentId || r.parentId === '0') {
-        rootNodes.push(item)
-      } else {
-        if (!childMap[r.parentId]) childMap[r.parentId] = []
-        childMap[r.parentId].push(item)
-      }
-    }
-
-    for (const root of rootNodes) {
-      if (childMap[root.id]) {
-        root.children = childMap[root.id]
-      }
-    }
-
+    const rootNodes = await getCommonDictTree({ onlyEnabled: false })
     res.json(successResponse(rootNodes))
   } catch (error: any) {
     res.status(500).json(errorResponse('获取项目字典树失败: ' + error.message))
   }
 })
 
-// 5.1 保存字典节点 POST /etbApi/brace/braceDict/save (对接真实 MySQL brace_dict)
+// 5.1 保存字典节点 POST /etbApi/brace/braceDict/save (支持自动/手动唯一 code、path 生成、缓存刷新)
 router.post('/braceDict/save', async (req, res) => {
   try {
-    const { id, name, code, parentId } = req.body
-    if (!name) return res.status(400).json(errorResponse('字典名称不能为空'))
+    const { id, name, code, parentId, sort, status } = req.body
+    const finalName = String(name || '').trim()
+    if (!finalName) return res.status(400).json(errorResponse('字典名称不能为空', 400))
+
+    const rawCode = code !== undefined && code !== null ? String(code).trim() : ''
 
     if (id) {
-      await pool.query(
-        `UPDATE brace_dict SET name = ?, code = COALESCE(?, code), last_update_time = NOW()
-         WHERE CAST(id AS CHAR) = ?`,
-        [name.trim(), code ? code.trim() : null, String(id)]
+      const [existingRows] = await pool.query<RowDataPacket[]>(
+        `SELECT CAST(id AS CHAR) as id, CAST(IFNULL(parent_id, '0') AS CHAR) as parentId, code, path, status, sort_no as sortNo
+         FROM brace_dict
+         WHERE CAST(id AS CHAR) = ? AND (del_flag = 0 OR del_flag IS NULL)
+         LIMIT 1`,
+        [String(id)]
       )
-      return res.json(successResponse({ success: true }, '字典更新成功'))
+      if (existingRows.length === 0) {
+        return res.status(404).json(errorResponse('字典节点不存在', 404))
+      }
+      const existing = existingRows[0]
+      const nextCode = rawCode || String(existing.code || '')
+      if (rawCode && rawCode !== existing.code) {
+        const [dupRows] = await pool.query<RowDataPacket[]>(
+          `SELECT id FROM brace_dict
+           WHERE type = 'common' AND CAST(IFNULL(parent_id, '0') AS CHAR) = ? AND code = ?
+             AND CAST(id AS CHAR) != ? AND (del_flag = 0 OR del_flag IS NULL)
+           LIMIT 1`,
+          [String(existing.parentId), rawCode, String(id)]
+        )
+        if (dupRows.length > 0) {
+          return res.status(400).json(errorResponse(`字典编码【${rawCode}】在同级中已存在`, 400))
+        }
+      }
+      let nextPath = nextCode
+      if (String(existing.parentId) !== '0') {
+        const [pRows] = await pool.query<RowDataPacket[]>(
+          `SELECT code FROM brace_dict WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+          [String(existing.parentId)]
+        )
+        if (pRows[0]?.code) {
+          nextPath = `${pRows[0].code}-${nextCode}`
+        }
+      }
+      const nextStatus = status !== undefined && status !== null ? (status ? 1 : 0) : Number(existing.status ?? 1)
+      const nextSort = sort !== undefined && sort !== null ? Number(sort) || 1 : Number(existing.sortNo || 1)
+
+      await pool.query(
+        `UPDATE brace_dict
+         SET name = ?, code = ?, custom_code = ?, path = ?, status = ?, sort_no = ?, last_update_time = NOW()
+         WHERE CAST(id AS CHAR) = ?`,
+        [finalName, nextCode, nextCode, nextPath, nextStatus, nextSort, String(id)]
+      )
+      invalidateDictCache('dict')
+      return res.json(successResponse({
+        id: String(id),
+        parentId: String(existing.parentId),
+        name: finalName,
+        code: nextCode,
+        path: nextPath,
+        status: nextStatus,
+        sort: nextSort
+      }, '字典更新成功'))
     }
 
-    const newId = String(Date.now())
-    const pId = parentId ? String(parentId) : '0'
+    const pId = parentId ? String(parentId).trim() : '0'
     const grade = pId !== '0' ? 1 : 0
-    const finalCode = code || 'DICT_' + Math.floor(100 + Math.random() * 900)
+    let parentCode = ''
+    if (pId !== '0') {
+      const [pRows] = await pool.query<RowDataPacket[]>(
+        `SELECT code FROM brace_dict WHERE CAST(id AS CHAR) = ? AND (del_flag = 0 OR del_flag IS NULL) LIMIT 1`,
+        [pId]
+      )
+      if (pRows.length === 0) {
+        return res.status(400).json(errorResponse('指定的父级字典节点不存在', 400))
+      }
+      parentCode = String(pRows[0].code || '')
+    }
+
+    let finalCode = rawCode
+    if (finalCode) {
+      const [dupRows] = await pool.query<RowDataPacket[]>(
+        `SELECT id FROM brace_dict
+         WHERE type = 'common' AND CAST(IFNULL(parent_id, '0') AS CHAR) = ? AND code = ?
+           AND (del_flag = 0 OR del_flag IS NULL)
+         LIMIT 1`,
+        [pId, finalCode]
+      )
+      if (dupRows.length > 0) {
+        return res.status(400).json(errorResponse(`字典编码【${finalCode}】在同级中已存在`, 400))
+      }
+    } else if (pId !== '0') {
+      const [sibRows] = await pool.query<RowDataPacket[]>(
+        `SELECT code FROM brace_dict WHERE type = 'common' AND CAST(parent_id AS CHAR) = ?`,
+        [pId]
+      )
+      let prefix = ''
+      let maxNum = 0
+      for (const s of sibRows) {
+        const m = /^([A-Z]+)(\d+)$/.exec(String(s.code || ''))
+        if (m) {
+          prefix = m[1]
+          const num = parseInt(m[2], 10)
+          if (num > maxNum) maxNum = num
+        }
+      }
+      finalCode = prefix
+        ? `${prefix}${String(maxNum + 1).padStart(2, '0')}`
+        : `DICT_${Date.now().toString().slice(-6)}`
+    } else {
+      finalCode = `DICT_${Date.now().toString().slice(-6)}`
+    }
+
+    const finalPath = parentCode ? `${parentCode}-${finalCode}` : finalCode
+    const [sortRows] = await pool.query<RowDataPacket[]>(
+      `SELECT IFNULL(MAX(sort_no), 0) as maxSort FROM brace_dict WHERE type = 'common' AND CAST(IFNULL(parent_id, '0') AS CHAR) = ?`,
+      [pId]
+    )
+    const finalSort = sort !== undefined && sort !== null ? Number(sort) || 1 : Number(sortRows[0]?.maxSort || 0) + 1
+    const newId = nextExtractId()
 
     await pool.query(
-      `INSERT INTO brace_dict (id, type, name, code, parent_id, grade, status, sort_no, insert_time)
-       VALUES (?, 'common', ?, ?, ?, ?, 1, 1, NOW())`,
-      [newId, name.trim(), finalCode, pId, grade]
+      `INSERT INTO brace_dict (id, type, name, code, custom_code, path, parent_id, grade, status, sort_no, del_flag, insert_time)
+       VALUES (?, 'common', ?, ?, ?, ?, ?, ?, 1, ?, 0, NOW())`,
+      [newId, finalName, finalCode, finalCode, finalPath, pId, grade, finalSort]
     )
 
-    res.json(successResponse({ id: newId, name: name.trim(), code: finalCode, parentId: pId, children: [] }, '新增字典节点成功'))
+    invalidateDictCache('dict')
+    res.json(successResponse({
+      id: newId,
+      parentId: pId,
+      type: 'common',
+      name: finalName,
+      code: finalCode,
+      path: finalPath,
+      sort: finalSort,
+      status: 1,
+      children: []
+    }, '新增字典节点成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('保存字典节点失败: ' + error.message))
   }
 })
 
-// 5.2 删除字典节点 POST /etbApi/brace/braceDict/delete (对接真实 MySQL brace_dict)
+// 5.2 删除字典节点 POST /etbApi/brace/braceDict/delete (带项目引用防护 + 刷新缓存)
 router.post('/braceDict/delete', async (req, res) => {
   try {
     const { id } = req.body
-    if (!id) return res.status(400).json(errorResponse('缺少字典ID'))
+    if (!id) return res.status(400).json(errorResponse('缺少字典ID', 400))
+
+    const [nodeRows] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as id, name, code FROM brace_dict WHERE CAST(id AS CHAR) = ? AND (del_flag = 0 OR del_flag IS NULL) LIMIT 1`,
+      [String(id)]
+    )
+    if (nodeRows.length === 0) {
+      return res.status(404).json(errorResponse('字典节点不存在或已删除', 404))
+    }
+    const node = nodeRows[0]
+
+    const [projRefRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) as cnt FROM project
+       WHERE (del_flag IS NULL OR del_flag = 0)
+         AND (censor IN (?, ?) OR scale IN (?, ?) OR master_minerals IN (?, ?) OR review_category IN (?, ?))`,
+      [String(node.code || ''), String(id), String(node.code || ''), String(id), String(node.code || ''), String(id), String(node.code || ''), String(id)]
+    )
+    if (Number(projRefRows[0]?.cnt || 0) > 0) {
+      return res.status(400).json(errorResponse(`字典项【${node.name}】已被 ${projRefRows[0].cnt} 个在库项目引用，不允许删除`, 400))
+    }
 
     await pool.query(
       `UPDATE brace_dict SET del_flag = 1, last_update_time = NOW()
@@ -513,6 +865,7 @@ router.post('/braceDict/delete', async (req, res) => {
       [String(id), String(id)]
     )
 
+    invalidateDictCache('dict')
     res.json(successResponse({ success: true }, '删除字典成功'))
   } catch (error: any) {
     res.status(500).json(errorResponse('删除字典失败: ' + error.message))

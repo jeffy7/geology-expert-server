@@ -1,7 +1,7 @@
 import { pool } from '../config/db'
 import { voiceBoxService } from './voiceBox'
 import { ttsService } from './tts'
-import { vmsConfig, sendTtsVoice } from './vms'
+import { voiceConfig } from './voiceConfig'
 import { popNextSubstituteFromPool } from './extractService'
 import type { RowDataPacket } from 'mysql2'
 
@@ -207,27 +207,31 @@ class NoticeQueueService {
       }
 
       let dialSuccess = false
-      let callId = `call-${Date.now()}-${item.id}`
+      let callId = `call_${Date.now()}_${item.id}_${Math.floor(100 + Math.random() * 900)}`
       let dialMsg = ''
       let audioFileName = 'expert_notice.wav'
-      let audioUrl = `/etbApi/expert-system/expert-notice/audio/play/${audioFileName}`
+      let audioUrl = `/uploads/audio/${audioFileName}`
+      let audioMd5 = ''
+      const roleLabel = isLeaderGroup ? '评审组长' : '评审专家'
+      const speechText = `尊敬的${item.eiName}专家您好，内蒙古自治区地质调查研究院邀请您担任${pName || '矿产资源'}项目的${roleLabel}${bidTime ? `，评审时间${bidTime}` : ''}${room ? `，地点${room}` : ''}。同意参加请按${voiceConfig.agreeKey}，放弃请按${voiceConfig.rejectKey}。`
 
-      // 无论走哪种通道，均先合成专属离线播报语音，留存可供试听下载的音频文件
+      // 按年月子目录 + 唯一 callId 合成专属离线播报语音，防止重试/二次呼叫覆盖历史存证
       try {
-        const customName = `notice_${item.id}.wav`
-        const roleLabel = isLeaderGroup ? '评审组长' : '评审专家'
-        const speechText = `尊敬的${item.eiName}专家您好，内蒙古自治区地质调查研究院邀请您担任${pName || '矿产资源'}项目的${roleLabel}${bidTime ? `，评审时间${bidTime}` : ''}${room ? `，地点${room}` : ''}。同意参加请按${vmsConfig.agreeKey}，放弃请按${vmsConfig.rejectKey}或0。`
-        const ttsRes = await ttsService.generateVoice(speechText, customName)
+        const customRelPath = ttsService.buildNoticeAudioRelPath(callId)
+        const ttsRes = await ttsService.generateVoice(speechText, customRelPath)
         if (ttsRes.success) {
-          audioFileName = customName
-          audioUrl = `/etbApi/expert-system/expert-notice/audio/play/${audioFileName}`
-          if (vmsConfig.channel === 'voicebox' && voiceBoxService.getStatus().handshaked) {
+          audioFileName = ttsRes.fileName
+          audioUrl = `/uploads/audio/${audioFileName}`
+          audioMd5 = ttsRes.md5
+          if (voiceBoxService.getStatus().handshaked) {
             // 对齐原工程两阶段下载校验：等待 CheckAudioDownload 确认完成后再拨号；若盒子下载仍失败则降级到预缓存的兜底语音
             const downloadOk = await voiceBoxService.downloadNoticeAudioAndWait(audioFileName, undefined, ttsRes.md5, 8000)
             if (!downloadOk) {
               console.warn(`[NoticeQueue] ⚠️ 盒子下载专属音频 ${audioFileName} 失败，自动降级为兜底音频 expert_notice.wav`)
               audioFileName = 'expert_notice.wav'
-              audioUrl = `/etbApi/expert-system/expert-notice/audio/play/${audioFileName}`
+              audioUrl = `/uploads/audio/${audioFileName}`
+              const fallbackRes = await ttsService.ensureDefaultNoticeAudio()
+              audioMd5 = fallbackRes.md5 || ''
             }
           }
         }
@@ -235,64 +239,55 @@ class NoticeQueueService {
         console.warn('[NoticeQueue] TTS 生成异常，使用兜底固定音频:', ttsErr.message)
       }
 
-      if (vmsConfig.channel === 'voicebox') {
-        const dialRes = await voiceBoxService.dial(item.phone, { extractRuleResultId: item.id, callId, audioFileName, audioUrl })
-        dialSuccess = dialRes.success
-        callId = dialRes.callId || callId
-        dialMsg = dialRes.message
-      } else {
-        const vmsRes = await sendTtsVoice(item.phone, [pName || '矿产资源评审项目', item.eiName])
-        dialSuccess = vmsRes.success
-        callId = vmsRes.callId || callId
-        dialMsg = vmsRes.message
-      }
+      const dialRes = await voiceBoxService.dial(item.phone, { extractRuleResultId: item.id, callId, audioFileName, audioUrl })
+      dialSuccess = dialRes.success
+      callId = dialRes.callId || callId
+      dialMsg = dialRes.message
 
       const callbackId = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`
       if (!dialSuccess) {
-        // 关键修复：设备离线/网关失败时不等待 50 秒，也不误标专家“三次未响应拒接”
+        // 设备离线/通道未就绪时不等待超时，也不误标专家“三次未响应拒接”
         await pool.query(
           `INSERT INTO notice_expert_callback
-            (id, extrace_rule_result_id, call_id, retry_num, remark, voice_failure_callback, notice_audio_file, notice_audio_url, insert_time)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-          [callbackId, item.id, callId, item.retryNum, `外呼通道未就绪: ${dialMsg}`, JSON.stringify({ code: -1, message: dialMsg }), audioFileName, audioUrl]
+            (id, extrace_rule_result_id, call_id, retry_num, remark, voice_failure_callback, notice_audio_file, notice_audio_url, notice_audio_md5, notice_speech_text, insert_time)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+          [callbackId, item.id, callId, item.retryNum, `外呼通道未就绪: ${dialMsg}`, JSON.stringify({ code: -1, message: dialMsg }), audioFileName, audioUrl, audioMd5 || null, speechText]
         ).catch(() => {})
         await pool.query('UPDATE extract_rule_result SET notice_state = 0 WHERE CAST(id AS CHAR) = ?', [String(item.id)]).catch(() => {})
         console.warn(`[NoticeQueue] ⚠️ 外呼通道未就绪，跳过误判拒接: ${item.eiName} (${dialMsg})`)
       } else {
         await pool.query(
           `INSERT INTO notice_expert_callback
-            (id, extrace_rule_result_id, call_id, retry_num, remark, notice_audio_file, notice_audio_url, insert_time)
-           VALUES (?, ?, ?, ?, ?, ?, ?, NOW())`,
-          [callbackId, item.id, callId, item.retryNum + 1, `第${item.retryNum + 1}次发起语音外呼（${dialMsg || '等待接听与按键确认'}）`, audioFileName, audioUrl]
+            (id, extrace_rule_result_id, call_id, retry_num, remark, notice_audio_file, notice_audio_url, notice_audio_md5, notice_speech_text, insert_time)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+          [callbackId, item.id, callId, item.retryNum + 1, `第${item.retryNum + 1}次发起语音外呼（${dialMsg || '等待接听与按键确认'}）`, audioFileName, audioUrl, audioMd5 || null, speechText]
         ).catch(() => {})
 
-        if (vmsConfig.channel === 'voicebox') {
-          const callResult = await voiceBoxService.waitForCallResolution(50000)
-          if (callResult.status === 'agreed') {
-            console.log(`[NoticeQueue] 专家 ${item.eiName} 已完成按键响应: agreed`)
-          } else if (callResult.status === 'rejected') {
-            console.log(`[NoticeQueue] 专家 ${item.eiName} 已完成按键响应: rejected`)
-            await this.enqueueSubstituteAfterFailure(item, '按键拒绝参会')
+        const callResult = await voiceBoxService.waitForCallResolution()
+        if (callResult.status === 'agreed') {
+          console.log(`[NoticeQueue] 专家 ${item.eiName} 已完成按键响应: agreed`)
+        } else if (callResult.status === 'rejected') {
+          console.log(`[NoticeQueue] 专家 ${item.eiName} 已完成按键响应: rejected`)
+          await this.enqueueSubstituteAfterFailure(item, '按键拒绝参会')
+        } else {
+          const nextRetry = item.retryNum + 1
+          if (nextRetry < voiceConfig.retryNum) {
+            await pool.query(
+              `UPDATE notice_expert_callback SET retry_num = ?, remark = ?, last_update_time = NOW() WHERE call_id = ?`,
+              [nextRetry, `第${nextRetry}次呼叫${callResult.reason || '无应答/未按键'}，等待轮询重试`, callId]
+            ).catch(() => {})
+            item.retryNum = nextRetry
+            this.queue.push(item)
           } else {
-            const nextRetry = item.retryNum + 1
-            if (nextRetry < vmsConfig.retryNum) {
-              await pool.query(
-                `UPDATE notice_expert_callback SET retry_num = ?, remark = ?, last_update_time = NOW() WHERE call_id = ?`,
-                [nextRetry, `第${nextRetry}次呼叫无应答/未按键，等待轮询重试`, callId]
-              ).catch(() => {})
-              item.retryNum = nextRetry
-              this.queue.push(item)
-            } else {
-              await pool.query(
-                `UPDATE extract_rule_result SET participate_state = 0, notice_state = 2, confirm_date = NOW() WHERE CAST(id AS CHAR) = ?`,
-                [String(item.id)]
-              )
-              await pool.query(
-                `UPDATE notice_expert_callback SET retry_num = ?, remark = '三次未响应，视为不参与', last_update_time = NOW() WHERE call_id = ?`,
-                [nextRetry, callId]
-              ).catch(() => {})
-              await this.enqueueSubstituteAfterFailure(item, '三次未响应视为不参与')
-            }
+            await pool.query(
+              `UPDATE extract_rule_result SET participate_state = 0, notice_state = 2, confirm_date = NOW() WHERE CAST(id AS CHAR) = ?`,
+              [String(item.id)]
+            )
+            await pool.query(
+              `UPDATE notice_expert_callback SET retry_num = ?, remark = '三次未响应，视为不参与', last_update_time = NOW() WHERE call_id = ?`,
+              [nextRetry, callId]
+            ).catch(() => {})
+            await this.enqueueSubstituteAfterFailure(item, '三次未响应视为不参与')
           }
         }
       }

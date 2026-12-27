@@ -17,7 +17,7 @@ import { initVoiceRecordingSchema } from './services/voiceSchemaBootstrap'
 import { initCoreExtractSchema } from './services/extractSchemaBootstrap'
 import { syncLeaveStates } from './services/extractService'
 import { successResponse, errorResponse } from './types'
-import { vmsConfig } from './services/vms'
+import { voiceConfig } from './services/voiceConfig'
 import { voiceBoxService } from './services/voiceBox'
 import { ttsService } from './services/tts'
 
@@ -59,7 +59,8 @@ app.get('/etbApi/health', (_req, res) => {
     status: 'UP',
     version: '1.0.0',
     system: '内蒙古自治区地调院矿产专家抽取复刻系统',
-    mockVmsEnabled: true,
+    voiceChannel: voiceConfig.channel,
+    voiceBoxConnected: voiceBoxService.getStatus().handshaked,
     timestamp: new Date().toISOString()
   }, '系统服务运行正常'))
 })
@@ -102,7 +103,7 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
   }, 10 * 60 * 1000)
   leaveSyncTimer.unref()
   await ttsService.ensureDefaultNoticeAudio()
-  if (vmsConfig.channel === 'voicebox' && vmsConfig.voiceBox.enabled) {
+  if (voiceConfig.voiceBox.enabled) {
     voiceBoxService.start()
   }
   console.log(`=======================================================`)

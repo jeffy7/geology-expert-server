@@ -1,34 +1,20 @@
 import { Router, Request, Response } from 'express'
 import path from 'path'
 import fs from 'fs'
-import multer from 'multer'
 import { pool } from '../config/db'
 import { successResponse, errorResponse } from '../types'
 import { voiceBoxService } from '../services/voiceBox'
 import { noticeQueueService } from '../services/noticeQueue'
-import { ttsService } from '../services/tts'
-import { vmsConfig, printVmsProperties, sendTtsVoice } from '../services/vms'
+import { ttsService, resolveSafeAudioPath } from '../services/tts'
+import {
+  voiceConfig,
+  printVoiceConfigProperties,
+  isSmsMockEnabled,
+  isSimulateEndpointsEnabled
+} from '../services/voiceConfig'
 import type { RowDataPacket } from 'mysql2'
 
 const router = Router()
-
-// 录音文件存储配置 (接收硬件语音盒子 UploadFile 上传或人工归档上传)
-const recordingStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    const dir = ttsService.getRecordingDir()
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-    cb(null, dir)
-  },
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname || '.mp3') || '.mp3'
-    const safePrefix = String((req.query.callId || req.body?.callId || 'rec')).replace(/[^a-zA-Z0-9_-]/g, '')
-    cb(null, `${safePrefix}_${Date.now()}${ext}`)
-  }
-})
-const recordingUpload = multer({
-  storage: recordingStorage,
-  limits: { fileSize: 50 * 1024 * 1024 }
-})
 
 function maskPhone(phone: string): string {
   if (!phone || phone.length < 7) return phone || ''
@@ -82,16 +68,15 @@ function streamAudioFile(req: Request, res: Response, absFilePath: string, downl
 // 1. 获取语音盒子状态与配置 GET /etbApi/expert-notice/config
 router.get('/config', (_req, res) => {
   res.json(successResponse({
-    channel: vmsConfig.channel,
-    mockVms: vmsConfig.mockVms,
+    channel: voiceConfig.channel,
     status: voiceBoxService.getStatus()
   }, '语音外呼服务配置正常'))
 })
 
-// 2. 打印脱敏后的 VmsProperties
+// 2. 打印脱敏后的语音外呼配置
 router.get('/print-vms-properties', (_req, res) => {
   res.json(successResponse({
-    ...printVmsProperties(),
+    ...printVoiceConfigProperties(),
     voiceBoxStatus: voiceBoxService.getStatus()
   }))
 })
@@ -205,7 +190,7 @@ router.get('/sendCallBack', async (req, res) => {
   }
 })
 
-// 6. 专家外呼流水详情 GET /etbApi/expert-notice/detail (含播报语音、通话录音与联动短信全字段)
+// 6. 专家外呼流水详情 GET /etbApi/expert-notice/detail (含播报语音存证与联动短信全字段)
 router.get('/detail', async (req, res) => {
   try {
     const {
@@ -239,8 +224,7 @@ router.get('/detail', async (req, res) => {
               CAST(c.extrace_rule_result_id AS CHAR) as extrace_rule_result_id,
               c.call_id, c.retry_num, c.remark,
               c.voicekey_callback, c.voice_failure_callback, c.voiceprompt_callback,
-              c.notice_audio_file, c.notice_audio_url,
-              c.record_file_name, c.record_file_url, c.record_duration, IFNULL(c.record_state, 0) as record_state,
+              c.notice_audio_file, c.notice_audio_url, c.notice_audio_md5, c.notice_speech_text,
               IFNULL(c.sms_notice_state, 0) as sms_notice_state, c.sms_notice_content,
               DATE_FORMAT(c.insert_time, '%Y-%m-%d %H:%i:%s') as insert_time,
               DATE_FORMAT(c.last_update_time, '%Y-%m-%d %H:%i:%s') as last_update_time,
@@ -264,14 +248,14 @@ router.get('/detail', async (req, res) => {
       const voiceFailureCallback = parseJsonSafe(r.voice_failure_callback)
       const voicepromptCallback = parseJsonSafe(r.voiceprompt_callback)
       const keypress = voicekeyCallback?.keypress || voicekeyCallback?.keyPress ||
-        (r.participate_state === 1 ? '1' : r.participate_state === 0 ? '2' : null)
-      const mobile = vmsConfig.enableDesensitization ? maskPhone(r.ei_phone || '') : (r.ei_phone || '')
+        (r.participate_state === 1 ? '1' : r.participate_state === 0 ? '0' : null)
+      const mobile = voiceConfig.enableDesensitization ? maskPhone(r.ei_phone || '') : (r.ei_phone || '')
       const audioFile = r.notice_audio_file || ''
-      const audioPlayUrl = r.notice_audio_url || (audioFile ? `/etbApi/expert-system/expert-notice/audio/play/${encodeURIComponent(audioFile)}` : '')
+      const encodedAudioPath = audioFile
+        ? audioFile.split('/').map((seg: string) => encodeURIComponent(seg)).join('/')
+        : ''
+      const audioPlayUrl = r.notice_audio_url || (encodedAudioPath ? `/etbApi/expert-system/expert-notice/audio/play/${encodedAudioPath}` : '')
       const audioDownloadUrl = audioFile ? `/etbApi/expert-system/expert-notice/audio/download?callbackId=${r.id}` : ''
-      const hasRecord = Number(r.record_state) === 2 && Boolean(r.record_file_name)
-      const recordPlayUrl = hasRecord ? `/etbApi/expert-system/expert-notice/recording/play/${r.id}` : ''
-      const recordDownloadUrl = hasRecord ? `/etbApi/expert-system/expert-notice/recording/download?callbackId=${r.id}` : ''
 
       return {
         id: r.id,
@@ -291,11 +275,8 @@ router.get('/detail', async (req, res) => {
         noticeAudioFile: audioFile,
         noticeAudioUrl: audioPlayUrl,
         noticeAudioDownloadUrl: audioDownloadUrl,
-        recordFileName: r.record_file_name || '',
-        recordFileUrl: recordPlayUrl,
-        recordDownloadUrl,
-        recordDuration: r.record_duration !== null && r.record_duration !== undefined ? Number(r.record_duration) : null,
-        recordState: Number(r.record_state || 0),
+        noticeAudioMd5: r.notice_audio_md5 || '',
+        noticeSpeechText: r.notice_speech_text || '',
         smsNoticeState: Number(r.sms_notice_state || 0),
         smsNoticeContent: r.sms_notice_content || '',
         insertTime: r.insert_time,
@@ -433,19 +414,28 @@ router.get('/time-line', async (req, res) => {
 })
 
 // =========================================================================
-// 7.1 播报语音播放与下载 (支持 HTML5 <audio> Range 拖动 & 附件下载)
+// 7.1 播报语音播放与下载 (兼容平铺文件名与 YYYY/MM/notice_xxx.wav，严格防路径穿越)
 // =========================================================================
-router.get('/audio/play/:fileName', (req, res) => {
-  const safeName = path.basename(String(req.params.fileName || ''))
-  if (!safeName) return res.status(400).json(errorResponse('缺少语音文件名'))
-  const absPath = path.join(ttsService.getAudioDir(), safeName)
-  streamAudioFile(req, res, absPath, safeName, req.query.download === '1')
+router.get('/audio/play/*', (req, res) => {
+  const rawRelPath = String((req.params as Record<string, any>)[0] || '').trim()
+  if (!rawRelPath) return res.status(400).json(errorResponse('缺少语音文件名', 400))
+  const absPath = resolveSafeAudioPath(ttsService.getAudioDir(), rawRelPath)
+  if (!absPath) return res.status(400).json(errorResponse('非法的音频文件路径', 400))
+  streamAudioFile(req, res, absPath, path.basename(absPath), req.query.download === '1')
+})
+
+router.get('/audio/download/*', (req, res) => {
+  const rawRelPath = String((req.params as Record<string, any>)[0] || '').trim()
+  if (!rawRelPath) return res.status(400).json(errorResponse('缺少语音文件名', 400))
+  const absPath = resolveSafeAudioPath(ttsService.getAudioDir(), rawRelPath)
+  if (!absPath) return res.status(400).json(errorResponse('非法的音频文件路径', 400))
+  streamAudioFile(req, res, absPath, path.basename(absPath), true)
 })
 
 router.get('/audio/download', async (req, res) => {
   try {
     const { callbackId, callId, extractRuleResultId, fileName } = req.query
-    let targetFile = fileName ? path.basename(String(fileName)) : ''
+    let targetFile = fileName ? String(fileName).trim() : ''
 
     if (!targetFile && (callbackId || callId || extractRuleResultId)) {
       const where = callbackId
@@ -458,182 +448,16 @@ router.get('/audio/download', async (req, res) => {
         `SELECT notice_audio_file FROM notice_expert_callback ${where} ORDER BY id DESC LIMIT 1`,
         [param]
       )
-      targetFile = rows[0]?.notice_audio_file ? path.basename(String(rows[0].notice_audio_file)) : ''
+      targetFile = rows[0]?.notice_audio_file ? String(rows[0].notice_audio_file).trim() : ''
     }
 
     if (!targetFile) targetFile = 'expert_notice.wav'
-    const absPath = path.join(ttsService.getAudioDir(), targetFile)
-    streamAudioFile(req, res, absPath, targetFile, true)
+    const absPath = resolveSafeAudioPath(ttsService.getAudioDir(), targetFile)
+    if (!absPath) return res.status(400).json(errorResponse('非法的音频文件路径', 400))
+    streamAudioFile(req, res, absPath, path.basename(absPath), true)
   } catch (error: any) {
     res.status(500).json(errorResponse('下载播报语音失败: ' + error.message))
   }
-})
-
-// =========================================================================
-// 7.2 通话录音接收上传 (硬件盒子 UploadFile 回调) & 在线播放 / 下载
-// =========================================================================
-router.post('/recording/upload', recordingUpload.any(), async (req, res) => {
-  try {
-    const files = (req.files as Express.Multer.File[]) || []
-    const uploaded = files[0]
-    if (!uploaded) {
-      return res.status(400).json(errorResponse('未接收到录音文件'))
-    }
-
-    // 解析硬件盒子 UploadFile 附带的 diykey / diyvalue 或标准表单/query字段
-    const meta: Record<string, string> = {}
-    if (req.body?.diykey && req.body?.diyvalue) {
-      const keys = String(req.body.diykey).split(',').map((s: string) => s.trim())
-      const vals = String(req.body.diyvalue).split(',').map((s: string) => s.trim())
-      keys.forEach((k: string, idx: number) => {
-        if (k) meta[k] = vals[idx] || ''
-      })
-    }
-
-    const callId = String(req.body?.callId || req.query.callId || meta.callId || '').trim()
-    const resultId = String(req.body?.extractRuleResultId || req.query.extractRuleResultId || meta.extractRuleResultId || '').trim()
-    const origNamePhoneMatch = String(uploaded.originalname || '').match(/(1[3-9]\d{9})/)
-    const phone = String(
-      req.body?.phone || req.body?.number || req.query.phone || req.query.number || meta.phone || origNamePhoneMatch?.[1] || ''
-    ).replace(/^\+86/, '').trim()
-    const durationRaw = req.body?.duration || req.body?.talktime || req.query.duration
-    const duration = durationRaw !== undefined && durationRaw !== '' && !isNaN(Number(durationRaw)) ? Number(durationRaw) : null
-
-    const savedFileName = uploaded.filename
-    let matchedCallbackId: string | null = null
-
-    if (callId) {
-      const [cb] = await pool.query<RowDataPacket[]>(
-        `SELECT CAST(id AS CHAR) as id FROM notice_expert_callback WHERE call_id = ? ORDER BY id DESC LIMIT 1`,
-        [callId]
-      )
-      matchedCallbackId = cb[0]?.id || null
-    }
-    if (!matchedCallbackId && resultId) {
-      const [cb] = await pool.query<RowDataPacket[]>(
-        `SELECT CAST(id AS CHAR) as id FROM notice_expert_callback WHERE CAST(extrace_rule_result_id AS CHAR) = ? ORDER BY id DESC LIMIT 1`,
-        [resultId]
-      )
-      matchedCallbackId = cb[0]?.id || null
-    }
-    if (!matchedCallbackId && phone) {
-      const [cb] = await pool.query<RowDataPacket[]>(
-        `SELECT CAST(c.id AS CHAR) as id
-         FROM notice_expert_callback c
-         LEFT JOIN extract_rule_result r ON c.extrace_rule_result_id = r.id
-         WHERE r.ei_phone = ?
-         ORDER BY c.id DESC LIMIT 1`,
-        [phone]
-      )
-      matchedCallbackId = cb[0]?.id || null
-    }
-    if (!matchedCallbackId) {
-      const recentMeta = voiceBoxService.getLastCallMeta()
-      if (recentMeta?.callId && Date.now() - recentMeta.startTime < 5 * 60 * 1000) {
-        const [cb] = await pool.query<RowDataPacket[]>(
-          `SELECT CAST(id AS CHAR) as id FROM notice_expert_callback WHERE call_id = ? ORDER BY id DESC LIMIT 1`,
-          [recentMeta.callId]
-        )
-        matchedCallbackId = cb[0]?.id || null
-      }
-    }
-
-    const playUrl = matchedCallbackId
-      ? `/etbApi/expert-system/expert-notice/recording/play/${matchedCallbackId}`
-      : `/uploads/recordings/${encodeURIComponent(savedFileName)}`
-
-    if (matchedCallbackId) {
-      await pool.query(
-        `UPDATE notice_expert_callback
-         SET record_file_name = ?,
-             record_file_url = ?,
-             record_duration = COALESCE(?, record_duration),
-             record_state = 2,
-             last_update_time = NOW()
-         WHERE CAST(id AS CHAR) = ?`,
-        [savedFileName, playUrl, duration, matchedCallbackId]
-      )
-    }
-
-    console.log(`[VoiceBox-Recording] ✅ 通话录音上传落库成功: file=${savedFileName}, size=${uploaded.size}, callbackId=${matchedCallbackId || 'unmatched'}`)
-    res.json(successResponse({
-      callbackId: matchedCallbackId,
-      callId,
-      extractRuleResultId: resultId,
-      recordFileName: savedFileName,
-      recordFileUrl: playUrl,
-      recordDownloadUrl: matchedCallbackId ? `/etbApi/expert-system/expert-notice/recording/download?callbackId=${matchedCallbackId}` : playUrl,
-      size: uploaded.size,
-      duration
-    }, '通话录音上传并归档成功'))
-  } catch (error: any) {
-    console.error('[VoiceBox-Recording] 录音上传失败:', error)
-    res.status(500).json(errorResponse('通话录音上传失败: ' + error.message))
-  }
-})
-
-router.get('/recording/play/:callbackId', async (req, res) => {
-  try {
-    const cbId = String(req.params.callbackId || '').trim()
-    if (!cbId) return res.status(400).json(errorResponse('缺少回调记录ID'))
-    const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT record_file_name FROM notice_expert_callback WHERE CAST(id AS CHAR) = ? LIMIT 1`,
-      [cbId]
-    )
-    const fileName = rows[0]?.record_file_name ? path.basename(String(rows[0].record_file_name)) : ''
-    if (!fileName) return res.status(404).json(errorResponse('该外呼记录暂无通话录音', 404))
-    const absPath = path.join(ttsService.getRecordingDir(), fileName)
-    streamAudioFile(req, res, absPath, fileName, req.query.download === '1')
-  } catch (error: any) {
-    res.status(500).json(errorResponse('读取通话录音失败: ' + error.message))
-  }
-})
-
-router.get('/recording/download', async (req, res) => {
-  try {
-    const { callbackId, callId, extractRuleResultId, fileName } = req.query
-    let targetFile = fileName ? path.basename(String(fileName)) : ''
-    if (!targetFile && (callbackId || callId || extractRuleResultId)) {
-      const where = callbackId
-        ? 'WHERE CAST(id AS CHAR) = ?'
-        : callId
-          ? 'WHERE call_id = ?'
-          : 'WHERE CAST(extrace_rule_result_id AS CHAR) = ?'
-      const param = String(callbackId || callId || extractRuleResultId)
-      const [rows] = await pool.query<RowDataPacket[]>(
-        `SELECT record_file_name FROM notice_expert_callback ${where} AND record_file_name IS NOT NULL ORDER BY id DESC LIMIT 1`,
-        [param]
-      )
-      targetFile = rows[0]?.record_file_name ? path.basename(String(rows[0].record_file_name)) : ''
-    }
-    if (!targetFile) return res.status(404).json(errorResponse('未找到对应的通话录音文件', 404))
-    const absPath = path.join(ttsService.getRecordingDir(), targetFile)
-    streamAudioFile(req, res, absPath, targetFile, true)
-  } catch (error: any) {
-    res.status(500).json(errorResponse('下载通话录音失败: ' + error.message))
-  }
-})
-
-// 7.3 硬件录音手动控制调试口 (StartRecord_Multi / StopRecord_Multi / UploadFile)
-router.post('/recording/start', (_req, res) => {
-  const ok = voiceBoxService.startRecord()
-  if (!ok) return res.status(502).json(errorResponse('语音盒子未连接，无法开启录音', 502))
-  res.json(successResponse({ recording: true }, '已向语音盒子下发开始录音指令'))
-})
-
-router.post('/recording/stop', (req, res) => {
-  const convertToMp3 = req.body?.convertToMp3 !== false
-  const ok = voiceBoxService.stopRecord(convertToMp3)
-  if (!ok) return res.status(502).json(errorResponse('语音盒子未连接，无法停止录音', 502))
-  res.json(successResponse({ recording: false, convertToMp3 }, '已向语音盒子下发停止录音指令'))
-})
-
-router.post('/recording/trigger-upload', (req, res) => {
-  const { file, callId, extractRuleResultId, phone } = req.body || {}
-  if (!file) return res.status(400).json(errorResponse('请提供盒子端录音文件路径 file'))
-  const ok = voiceBoxService.triggerRecordUpload(String(file), { callId, extractRuleResultId, phone })
-  if (!ok) return res.status(502).json(errorResponse('语音盒子未连接，无法触发录音上传', 502))
-  res.json(successResponse({ triggered: true, file }, '已向语音盒子下发录音上传指令'))
 })
 
 // 8. 原生测试短信接口 GET /etbApi/expert-notice/test-send-sms
@@ -645,7 +469,7 @@ router.get('/test-send-sms', (req, res) => {
     voiceBoxService.sendSms(phone, content)
     return res.json(successResponse({ status: 'ok', isMockChannel: false, channel: 'voicebox', phone, msg: '已通过语音盒子下发测试短信' }))
   }
-  const isMock = process.env.SMS_MOCK !== 'false'
+  const isMock = isSmsMockEnabled()
   res.json(successResponse({
     status: 'ok',
     isMockChannel: isMock,
@@ -660,7 +484,7 @@ router.get('/send-test-message', async (req, res) => {
   if (!phone) {
     return res.status(400).json(errorResponse('请提供 phone 参数'))
   }
-  const result = await sendTtsVoice(String(phone), ['地调院外呼通道连通性测试'])
+  const result = await voiceBoxService.dial(String(phone))
   res.json(successResponse(result))
 })
 
@@ -671,7 +495,7 @@ router.post('/test-call', async (req, res) => {
     if (!phone) {
       return res.status(400).json(errorResponse('必须提供测试手机号 phone'))
     }
-    const result = await sendTtsVoice(String(phone), ['地调院测试外呼'])
+    const result = await voiceBoxService.dial(String(phone))
     if (result.success) {
       res.json(successResponse(result, result.message))
     } else {
@@ -683,14 +507,17 @@ router.post('/test-call', async (req, res) => {
   }
 })
 
-// 11. 模拟专家手机按键联调接口 POST /etbApi/expert-notice/simulate-keypress (受显式开关控制)
+// 11. 模拟专家手机按键联调接口 POST /etbApi/expert-notice/simulate-keypress (生产默认关闭，仅支持 1/0)
 router.post('/simulate-keypress', async (req, res) => {
-  if (process.env.ENABLE_SIMULATE_ENDPOINTS === 'false') {
+  if (!isSimulateEndpointsEnabled()) {
     return res.status(403).json(errorResponse('生产环境已关闭模拟按键调试接口', 403))
   }
   try {
-    const { keypress = '1', key = '1', projectId, ruleId, groupId } = req.body || {}
-    const k = String(keypress || key || '1').trim()
+    const { keypress, key, projectId, ruleId, groupId } = req.body || {}
+    const k = String(keypress ?? key ?? '').trim()
+    if (k !== voiceConfig.agreeKey && k !== voiceConfig.rejectKey) {
+      return res.status(400).json(errorResponse(`仅支持模拟按键 1（同意）或 0（放弃），收到无效按键: ${k}`, 400))
+    }
     await voiceBoxService.handleKeypressCallback(k, { simulated: true })
 
     let pId = projectId
@@ -767,7 +594,7 @@ router.post('/callback', async (req, res) => {
         )
       }
       // 对齐 Java VoiceBoxNoticeManager:219-223：空号/停机等特定失败码自动停用该专家
-      if (resultId && Number.isFinite(failCode) && vmsConfig.ignoreRetryFailCodeList.includes(failCode)) {
+      if (resultId && Number.isFinite(failCode) && voiceConfig.ignoreRetryFailCodeList.includes(failCode)) {
         const [rData] = await pool.query<RowDataPacket[]>(
           `SELECT CAST(ei_id AS CHAR) as eiId FROM extract_rule_result WHERE CAST(id AS CHAR) = ? LIMIT 1`,
           [resultId]
@@ -784,13 +611,16 @@ router.post('/callback', async (req, res) => {
 
     if (keypress !== undefined && keypress !== null && String(keypress).trim() !== '') {
       const k = String(keypress).trim()
-      const isAgree = k === String(vmsConfig.agreeKey)
-      const isReject = k === String(vmsConfig.rejectKey) || k === '0'
+      if (k !== voiceConfig.agreeKey && k !== voiceConfig.rejectKey) {
+        return res.json({ result: 0, errmsg: 'IGNORED' })
+      }
+      const isAgree = k === voiceConfig.agreeKey
+      const isReject = k === voiceConfig.rejectKey
 
       if (cbId) {
         await pool.query(
           `UPDATE notice_expert_callback SET voicekey_callback = ?, remark = ?, last_update_time = NOW() WHERE CAST(id AS CHAR) = ?`,
-          [JSON.stringify(payload), isAgree ? `专家按键【${k}】确认同意参会` : isReject ? `专家按键【${k}】拒绝参会` : `收到按键【${k}】`, cbId]
+          [JSON.stringify(payload), isAgree ? '专家按 1 同意参加' : '专家按 0 放弃参加', cbId]
         )
       }
 

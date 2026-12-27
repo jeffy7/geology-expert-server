@@ -16,18 +16,34 @@ export interface TtsResult {
   message: string
 }
 
+export function buildNoticeAudioRelPath(callId: string, now: Date = new Date()): string {
+  const year = String(now.getFullYear())
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const safeCallId = String(callId || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '_')
+  return `${year}/${month}/notice_${safeCallId}.wav`
+}
+
+/**
+ * 校验并解析 uploads/audio 内的安全绝对路径，严格防止路径穿越
+ */
+export function resolveSafeAudioPath(audioDir: string, requestedRelPath: string): string | null {
+  const raw = String(requestedRelPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim()
+  if (!raw || raw.includes('\0')) return null
+  const resolvedBase = path.resolve(audioDir)
+  const resolvedTarget = path.resolve(resolvedBase, raw)
+  if (resolvedTarget === resolvedBase || !resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    return null
+  }
+  return resolvedTarget
+}
+
 export class TtsService {
   private outputDir: string
-  private recordingDir: string
 
   constructor() {
     this.outputDir = path.join(process.cwd(), 'uploads/audio')
-    this.recordingDir = path.join(process.cwd(), 'uploads/recordings')
     if (!fs.existsSync(this.outputDir)) {
       fs.mkdirSync(this.outputDir, { recursive: true })
-    }
-    if (!fs.existsSync(this.recordingDir)) {
-      fs.mkdirSync(this.recordingDir, { recursive: true })
     }
   }
 
@@ -35,8 +51,8 @@ export class TtsService {
     return this.outputDir
   }
 
-  public getRecordingDir(): string {
-    return this.recordingDir
+  public buildNoticeAudioRelPath(callId: string, now: Date = new Date()): string {
+    return buildNoticeAudioRelPath(callId, now)
   }
 
   /**
@@ -109,7 +125,7 @@ export class TtsService {
         message: '兜底通知音频已就绪'
       }
     }
-    const defaultText = '尊敬的评审专家您好，内蒙古自治区地质调查研究院邀请您参加矿产资源储量项目评审。同意参加请按1，放弃请按2或0。'
+    const defaultText = '尊敬的评审专家您好，内蒙古自治区地质调查研究院邀请您参加矿产资源储量项目评审。同意参加请按1，放弃请按0。'
     const res = await this.generateVoice(defaultText, defaultName)
     if (res.success) {
       console.log(`[TTS] ✅ 已自动生成兜底通知音频: ${defaultPath} (md5=${res.md5})`)
@@ -126,8 +142,23 @@ export class TtsService {
    * - Linux 使用 ekho + ffmpeg (如可用)
    */
   public async generateVoice(text: string, customFileName?: string): Promise<TtsResult> {
-    const safeFileName = path.basename(customFileName || `voice-${Date.now()}.wav`)
-    const finalWavPath = path.join(this.outputDir, safeFileName)
+    const rawRelName = String(customFileName || `voice-${Date.now()}.wav`).replace(/\\/g, '/').replace(/^\/+/, '').trim()
+    const finalWavPath = resolveSafeAudioPath(this.outputDir, rawRelName)
+    if (!finalWavPath) {
+      return {
+        success: false,
+        filePath: '',
+        fileName: rawRelName,
+        md5: '',
+        isFallback: true,
+        message: '非法音频保存路径'
+      }
+    }
+    const safeFileName = path.relative(this.outputDir, finalWavPath).replace(/\\/g, '/')
+    const targetDir = path.dirname(finalWavPath)
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true })
+    }
     const platform = os.platform()
     const safeText = String(text || '').replace(/[\r\n\t\0]/g, ' ').trim()
 
@@ -143,7 +174,7 @@ export class TtsService {
     }
 
     let tempFile = ''
-    const tempOutWav = path.join(this.outputDir, `.${safeFileName}.${Date.now()}.tmp.wav`)
+    const tempOutWav = path.join(targetDir, `.${path.basename(finalWavPath)}.${Date.now()}.tmp.wav`)
     try {
       if (platform === 'darwin') {
         try {

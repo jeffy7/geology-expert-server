@@ -1,7 +1,6 @@
 import { Router } from 'express'
 import { pool } from '../config/db'
 import { successResponse, errorResponse } from '../types'
-import { sendTtsVoice } from '../services/vms'
 import { voiceBoxService } from '../services/voiceBox'
 import { noticeQueueService } from '../services/noticeQueue'
 import {

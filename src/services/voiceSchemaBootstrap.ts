@@ -21,6 +21,8 @@ export async function initVoiceRecordingSchema() {
     // 1. 补齐 notice_expert_callback 语音播报、双向通话录音与联动短信字段
     await ensureColumn('notice_expert_callback', 'notice_audio_file', "VARCHAR(255) DEFAULT NULL COMMENT '本次播报语音文件名'")
     await ensureColumn('notice_expert_callback', 'notice_audio_url', "VARCHAR(500) DEFAULT NULL COMMENT '本次播报语音访问URL'")
+    await ensureColumn('notice_expert_callback', 'notice_audio_md5', "VARCHAR(64) DEFAULT NULL COMMENT '本次播报语音文件MD5'")
+    await ensureColumn('notice_expert_callback', 'notice_speech_text', "TEXT DEFAULT NULL COMMENT '本次播报语音原文'")
     await ensureColumn('notice_expert_callback', 'record_file_name', "VARCHAR(255) DEFAULT NULL COMMENT '通话录音文件名'")
     await ensureColumn('notice_expert_callback', 'record_file_url', "VARCHAR(500) DEFAULT NULL COMMENT '通话录音播放URL'")
     await ensureColumn('notice_expert_callback', 'record_duration', "INT DEFAULT 0 COMMENT '通话录音时长(秒)'")

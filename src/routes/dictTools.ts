@@ -520,6 +520,7 @@ router.post('/braceDict/delete', async (req, res) => {
 })
 
 import { voiceBoxService } from '../services/voiceBox'
+import { isSmsMockEnabled } from '../services/voiceConfig'
 import { resolveRequestUser } from '../middleware/auth'
 
 // 6. 短信群发分页与详情 (对接真实 MySQL bulk_sms 与 bulk_sms_detail)
@@ -629,7 +630,7 @@ router.post('/bulk-sms/start', async (req, res) => {
         let callBackMsg = ''
         if (sentOk) {
           callBackMsg = '已通过EV982E盒子SIM卡网关下发'
-        } else if (process.env.SMS_MOCK !== 'false') {
+        } else if (isSmsMockEnabled()) {
           sentOk = true
           callBackMsg = '[SMS_MOCK=true] 本地联调模拟下发短信成功'
         } else {
@@ -691,7 +692,7 @@ router.post('/bulk-sms/start', async (req, res) => {
 
       if (isSent) {
         callBackMsg = '已通过EV982E盒子SIM卡网关下发'
-      } else if (process.env.SMS_MOCK !== 'false') {
+      } else if (isSmsMockEnabled()) {
         isSent = true
         callBackMsg = '[SMS_MOCK=true] 本地联调模拟下发短信成功'
       } else {

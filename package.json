@@ -14,8 +14,7 @@
     "express": "^4.21.2",
     "jsonwebtoken": "^9.0.2",
     "multer": "^2.5.0",
-    "mysql2": "^3.24.6",
-    "tencentcloud-sdk-nodejs": "^4.1.337"
+    "mysql2": "^3.24.6"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

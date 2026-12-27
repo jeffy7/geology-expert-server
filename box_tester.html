@@ -406,14 +406,18 @@
               const key = String(
                 dyn.dtmf || dyn.keypress || data.keypress || "",
               ).trim();
-              if (key && key !== "E") {
+              if (key) {
+                if (key !== "1" && key !== "0") {
+                  log(`⚠️ 忽略无效按键: [ ${key} ]（仅响应 1/0）`);
+                  return;
+                }
                 log(`🎯【按键回调成功】捕获到专家按键: [ ${key} ]`);
                 if (key === "1")
                   log(
                     "👉 【业务判定】收到 1：专家同意参会！更新 participateState=1 并锁定！",
                   );
-                else if (key === "0" || key === "2")
-                  log("👉 【业务判定】收到 0/2：专家放弃参会！");
+                else if (key === "0")
+                  log("👉 【业务判定】收到 0：专家放弃参会！");
 
                 // 原厂标准时序：收到有效确认按键后，主动下发挂机指令
                 log("📴 收到确认按键，系统自动下发 HangUp_Multi 挂断电话！");

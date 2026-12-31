@@ -85,6 +85,61 @@ export const authenticateToken = (req: Request, res: Response, next: NextFunctio
   })
 }
 
+export interface ResolvedRole {
+  roleKey: string
+  roleId: string
+  isAdmin: boolean
+  isSck: boolean
+  isPszx: boolean
+}
+
+/**
+ * 从请求头（req.user / Bearer Token / identityRole）解析当前角色信息，供列表过滤与审批节点鉴权复用
+ */
+export const resolveRequestRole = (req: Request): ResolvedRole => {
+  let currentRoleKey = ''
+  let currentRoleId = ''
+
+  if (req.user) {
+    currentRoleKey = req.user.roleKey || ''
+    currentRoleId = req.user.roleId || ''
+  } else {
+    const authHeader = req.headers['authorization']
+    const token = authHeader && authHeader.split(' ')[1]
+    if (token) {
+      try {
+        const decoded = jwt.verify(token, JWT_SECRET) as AuthenticatedUser
+        req.user = decoded
+        currentRoleKey = decoded.roleKey || ''
+        currentRoleId = decoded.roleId || ''
+      } catch {
+        // Token 无效或过期
+      }
+    }
+  }
+
+  if (!currentRoleId) {
+    currentRoleId = String(req.headers['identityrole'] || '')
+    if (currentRoleId === 'IdentityRole_Admin') currentRoleKey = 'admin'
+    else if (currentRoleId === 'IdentityRole_33') currentRoleKey = 'lxr'
+    else if (currentRoleId === 'IdentityRole_34') currentRoleKey = 'sck'
+    else if (currentRoleId === 'IdentityRole_35') currentRoleKey = 'pszx'
+    else if (currentRoleId === 'IdentityRole_36') currentRoleKey = 'zjgly'
+  }
+
+  const isAdmin = currentRoleKey === 'admin' || currentRoleId === 'IdentityRole_Admin'
+  const isSck = currentRoleKey === 'sck' || currentRoleId === 'IdentityRole_34'
+  const isPszx = currentRoleKey === 'pszx' || currentRoleId === 'IdentityRole_35'
+
+  return {
+    roleKey: currentRoleKey,
+    roleId: currentRoleId,
+    isAdmin,
+    isSck,
+    isPszx
+  }
+}
+
 /**
  * 校验当前登录用户是否具备指定角色 (RBAC 核心拦截)。
  * 支持传入 roleKey（如 'admin', 'lxr', 'sck', 'pszx', 'zjgly'）或 roleId（如 'IdentityRole_34'）。
@@ -93,38 +148,10 @@ export const authenticateToken = (req: Request, res: Response, next: NextFunctio
  */
 export const requireRoles = (...allowedRoles: string[]) => {
   return (req: Request, res: Response, next: NextFunction) => {
-    let currentRoleKey = ''
-    let currentRoleId = ''
-
-    if (req.user) {
-      currentRoleKey = req.user.roleKey || ''
-      currentRoleId = req.user.roleId || ''
-    } else {
-      const authHeader = req.headers['authorization']
-      const token = authHeader && authHeader.split(' ')[1]
-      if (token) {
-        try {
-          const decoded = jwt.verify(token, JWT_SECRET) as AuthenticatedUser
-          req.user = decoded
-          currentRoleKey = decoded.roleKey || ''
-          currentRoleId = decoded.roleId || ''
-        } catch {
-          // Token 无效或过期
-        }
-      }
-    }
-
-    if (!currentRoleId) {
-      currentRoleId = String(req.headers['identityrole'] || '')
-      if (currentRoleId === 'IdentityRole_Admin') currentRoleKey = 'admin'
-      else if (currentRoleId === 'IdentityRole_33') currentRoleKey = 'lxr'
-      else if (currentRoleId === 'IdentityRole_34') currentRoleKey = 'sck'
-      else if (currentRoleId === 'IdentityRole_35') currentRoleKey = 'pszx'
-      else if (currentRoleId === 'IdentityRole_36') currentRoleKey = 'zjgly'
-    }
+    const { roleKey: currentRoleKey, roleId: currentRoleId, isAdmin } = resolveRequestRole(req)
 
     // 超级管理员全权放行
-    if (currentRoleKey === 'admin' || currentRoleId === 'IdentityRole_Admin') {
+    if (isAdmin) {
       return next()
     }
 

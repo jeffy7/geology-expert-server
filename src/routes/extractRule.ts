@@ -15,12 +15,19 @@ import {
   resolveMajorLabel,
   saveCandidatePool
 } from '../services/extractService'
-import { resolveRequestUser, requireRoles } from '../middleware/auth'
+import { resolveRequestUser, resolveRequestRole, requireRoles } from '../middleware/auth'
 import { getAuditStateName, getExtractStateName } from '../constants/enums'
 import { resolveMajorFromDb } from '../services/dictService'
 import type { RowDataPacket, ResultSetHeader } from 'mysql2'
 
 const router = Router()
+
+let lastAuditRecordId = 0
+const nextAuditRecordId = (): string => {
+  const candidate = Date.now() * 1000
+  lastAuditRecordId = candidate > lastAuditRecordId ? candidate : lastAuditRecordId + 1
+  return String(lastAuditRecordId)
+}
 
 // 辅助函数：根据专业代码实时查库获取中文专业名
 const lookupMajorName = async (val: string): Promise<string> => {
@@ -102,6 +109,7 @@ router.get('/extractRule/page', async (req, res) => {
         DATE_FORMAT(p.bid_open_time, '%Y-%m-%d %H:%i:%s') as bidOpenTime,
         COALESCE(r.event_type, 1) as eventType,
         COALESCE(r.audit_state, -1) as auditState,
+        COALESCE(r.audit_step, 0) as auditStep,
         COALESCE(r.extract_state, 0) as extractState,
         r.extracting_state as extractingState,
         DATE_FORMAT(r.start_extract_time, '%Y-%m-%d %H:%i:%s') as startExtractTime,
@@ -642,11 +650,11 @@ router.post('/extractRule/submitAudit', requireRoles('lxr', 'IdentityRole_33'), 
       }
     }
 
-    // 2. 更新 extract_rule 表，设置 audit_state = 0 (待审批)
+    // 2. 更新 extract_rule 表，设置 audit_state = 0 (待审批), audit_step = 1 (待审查科一级审批)
     await pool.query(
-      `INSERT INTO extract_rule (id, project_id, event_type, audit_state, extract_state, insert_time)
-       VALUES (?, ?, 1, 0, 0, NOW())
-       ON DUPLICATE KEY UPDATE audit_state = 0, extract_state = 0, last_update_time = NOW()`,
+      `INSERT INTO extract_rule (id, project_id, event_type, audit_state, audit_step, extract_state, insert_time)
+       VALUES (?, ?, 1, 0, 1, 0, NOW())
+       ON DUPLICATE KEY UPDATE audit_state = 0, audit_step = 1, extract_state = 0, last_update_time = NOW()`,
       [effectiveRuleId, projectId]
     )
 
@@ -781,20 +789,27 @@ router.post('/extractRule/submitAudit', requireRoles('lxr', 'IdentityRole_33'), 
       )
     }
 
-    // 5. 插入 audit_record 审批流水记录（真实轮次与操作人）
-    const auditRecId = Date.now().toString()
+    // 5. 插入 audit_record 审批流水记录（发起节点：audit_step = 0, audit_result = NULL, audit_comment = '-'）
+    const [ruleTypeRows] = await pool.query<RowDataPacket[]>(
+      `SELECT event_type as eventType FROM extract_rule WHERE id = ? LIMIT 1`,
+      [effectiveRuleId]
+    )
+    const isSupplementApply = Number(ruleTypeRows[0]?.eventType) === 2
+    const applyTaskName = isSupplementApply ? `第${applyNum}次补抽申请` : `第${applyNum}次抽取申请`
+    const auditRecId = nextAuditRecordId()
     await pool.query(
-      `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_comment, audit_user_name, audit_time)
-       VALUES (?, ?, ?, NULL, '已提交抽取申请，等待审查科科长审批', ?, NOW())`,
-      [auditRecId, effectiveRuleId, `第${applyNum}次抽取申请`, operator.name || '立项人']
+      `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_step, audit_comment, audit_user_id, audit_user_name, audit_time)
+       VALUES (?, ?, ?, NULL, 0, '-', ?, ?, NOW())`,
+      [auditRecId, effectiveRuleId, applyTaskName, operator.id, operator.name || '立项人']
     )
 
     res.json(successResponse({
       ruleId: effectiveRuleId,
       projectId,
       auditState: 0,
+      auditStep: 1,
       applyNum
-    }, '抽取申请已成功送审审查科！'))
+    }, '抽取申请已提交审批，等待审查科一级审批！'))
   } catch (error: any) {
     console.error('提交送审失败:', error)
     res.status(500).json(errorResponse('提交送审失败: ' + error.message))
@@ -868,6 +883,17 @@ const handleCoreExtract = async (req: any, res: any) => {
     const rule = rules[0]
     const pId = rule.project_id
     const reviewTime = rule.bid_evaluation_time || null
+
+    // 1.1 前置审批守卫：正式抽取/补抽必须完成两级审批 (audit_state = 1) 后方可进入抽取
+    if (Number(rule.event_type) !== 0 && Number(rule.audit_state) !== 1) {
+      await conn.rollback()
+      const msg = Number(rule.audit_state) === 0
+        ? (Number(rule.audit_step) === 2
+          ? '抽取申请正待评审中心二级审批，审批通过后方可抽取'
+          : '抽取申请正待审查科一级审批，审批通过后方可抽取')
+        : '当前抽取规则尚未审批通过，禁止进入正式抽取'
+      return res.status(400).json(errorResponse(msg, 400))
+    }
 
     // 2. 统一解析规则快照（兼容现行 Node 扁平 JSON 与历史 Java 嵌套 JSON）
     const snapshot = await loadRuleSnapshot(conn, ruleId, pId)
@@ -2201,13 +2227,13 @@ router.get('/ruleState', async (req, res) => {
   try {
     const { ruleId } = req.query
     const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT audit_state as auditState, extract_state as extractState FROM extract_rule WHERE id = ?`,
+      `SELECT audit_state as auditState, COALESCE(audit_step, 0) as auditStep, extract_state as extractState FROM extract_rule WHERE id = ?`,
       [ruleId]
     )
     if (rows && rows.length > 0) {
       res.json(successResponse(rows[0]))
     } else {
-      res.json(successResponse({ auditState: 0, extractState: 0 }))
+      res.json(successResponse({ auditState: 0, auditStep: 0, extractState: 0 }))
     }
   } catch (error: any) {
     res.status(500).json(errorResponse(error.message))
@@ -2227,16 +2253,29 @@ router.get('/auditRecord/getAllListByBusinessId', async (req, res) => {
         CAST(business_id AS CHAR) as businessId,
         task_name as taskName,
         audit_result as auditResult,
+        COALESCE(audit_step, 0) as auditStep,
         audit_comment as auditComment,
         audit_user_name as auditUserName,
         DATE_FORMAT(audit_time, '%Y-%m-%d %H:%i:%s') as auditTime
        FROM audit_record
        WHERE business_id = ?
-       ORDER BY audit_time ASC`,
+       ORDER BY audit_time ASC, id ASC`,
       [businessId]
     )
 
-    res.json(successResponse(rows))
+    // 严格对齐 AuditResultEnum：0=通过，1=不通过，null=发起节点
+    const list = rows.map(row => {
+      const resultVal = row.auditResult === null || row.auditResult === undefined ? null : Number(row.auditResult)
+      const auditResultText = resultVal === 0 ? '通过' : (resultVal === 1 ? '不通过' : null)
+      return {
+        ...row,
+        auditResult: resultVal,
+        auditStep: Number(row.auditStep || 0),
+        auditResultText
+      }
+    })
+
+    res.json(successResponse(list))
   } catch (error: any) {
     res.status(500).json(errorResponse('获取审批流水失败'))
   }
@@ -2251,6 +2290,7 @@ router.get('/extractRuleAudit/page', async (req, res) => {
     const p = Math.max(1, parseInt(current as string, 10))
     const ps = Math.max(1, parseInt(size as string, 10))
     const offset = (p - 1) * ps
+    const role = resolveRequestRole(req)
 
     let whereClause = 'WHERE 1=1'
     const params: any[] = []
@@ -2263,11 +2303,44 @@ router.get('/extractRuleAudit/page', async (req, res) => {
       whereClause += ' AND p.project_name LIKE ?'
       params.push(`%${pName}%`)
     }
-    // 原生系统状态机映射：1-待审批(audit_state=0)；2-已审批(audit_state IN (1, 2))
+
+    // 两级串行审批按角色精准隔离过滤：
+    //   sck : 未审核 = (audit_state=0 AND audit_step=1); 已审核 = 审查科已通过待二级审(audit_step=2) 或 终态且审查科审过
+    //   pszx: 未审核 = (audit_state=0 AND audit_step=2); 已审核 = 终态且本轮存在评审中心(audit_step=2)审批记录
+    //   admin: 查看全部待审与已审
     if (String(auditState) === '1') {
-      whereClause += ' AND r.audit_state = 0'
+      if (role.isSck && !role.isAdmin) {
+        whereClause += ' AND r.audit_state = 0 AND r.audit_step = 1'
+      } else if (role.isPszx && !role.isAdmin) {
+        whereClause += ' AND r.audit_state = 0 AND r.audit_step = 2'
+      } else {
+        whereClause += ' AND r.audit_state = 0'
+      }
     } else if (String(auditState) === '2') {
-      whereClause += ' AND r.audit_state IN (1, 2)'
+      if (role.isSck && !role.isAdmin) {
+        whereClause += ` AND (
+          (r.audit_state = 0 AND r.audit_step = 2)
+          OR (r.audit_state IN (1, 2) AND EXISTS (
+            SELECT 1 FROM audit_record ar WHERE ar.business_id = r.id AND ar.audit_step = 1
+          ))
+        )`
+      } else if (role.isPszx && !role.isAdmin) {
+        whereClause += ` AND r.audit_state IN (1, 2) AND EXISTS (
+          SELECT 1 FROM audit_record ar
+          WHERE ar.business_id = r.id
+            AND ar.audit_step = 2
+            AND (
+              NOT EXISTS (SELECT 1 FROM audit_record ar0 WHERE ar0.business_id = r.id AND ar0.audit_step = 0)
+              OR ar.audit_time > (SELECT MAX(ar0.audit_time) FROM audit_record ar0 WHERE ar0.business_id = r.id AND ar0.audit_step = 0)
+              OR (
+                ar.audit_time = (SELECT MAX(ar0.audit_time) FROM audit_record ar0 WHERE ar0.business_id = r.id AND ar0.audit_step = 0)
+                AND ar.id >= (SELECT MAX(ar0.id) FROM audit_record ar0 WHERE ar0.business_id = r.id AND ar0.audit_step = 0)
+              )
+            )
+        )`
+      } else {
+        whereClause += ' AND r.audit_state IN (1, 2)'
+      }
     } else if (auditState !== undefined && auditState !== '') {
       whereClause += ' AND r.audit_state = ?'
       params.push(auditState)
@@ -2303,6 +2376,7 @@ router.get('/extractRuleAudit/page', async (req, res) => {
         DATE_FORMAT(p.bid_open_time, '%Y-%m-%d %H:%i:%s') as bidOpenTime,
         DATE_FORMAT(COALESCE(p.bid_evaluation_time, p.bid_open_time), '%Y-%m-%d %H:%i:%s') as bidEvaluationTime,
         r.audit_state as auditState,
+        COALESCE(r.audit_step, 0) as auditStep,
         r.extract_state as extractState,
         r.event_type as eventType,
         DATE_FORMAT(r.insert_time, '%Y-%m-%d %H:%i:%s') as insertTime
@@ -2314,14 +2388,22 @@ router.get('/extractRuleAudit/page', async (req, res) => {
       [...params, ps, offset]
     )
 
+    // 审查科「已审核」视角：已一级通过正待评审中心二级审批的记录，在审查科已审核列表中展示为审核通过(1)
+    const list = rows.map(row => {
+      if (role.isSck && !role.isAdmin && String(auditState) === '2' && Number(row.auditState) === 0 && Number(row.auditStep) === 2) {
+        return { ...row, auditState: 1 }
+      }
+      return row
+    })
+
     res.json(successResponse({
       total,
-      list: rows,
+      list,
       pageNum: p,
       pageSize: ps,
-      size: rows.length,
+      size: list.length,
       startRow: offset + 1,
-      endRow: offset + rows.length,
+      endRow: offset + list.length,
       pages: Math.ceil(total / ps)
     }))
   } catch (error: any) {
@@ -2500,32 +2582,37 @@ router.get('/extractRuleAudit/getInfo', async (req, res) => {
   }
 })
 
-router.post('/extractRuleAudit/audit', requireRoles('sck', 'IdentityRole_34'), async (req, res) => {
+router.post('/extractRuleAudit/audit', requireRoles('sck', 'IdentityRole_34', 'pszx', 'IdentityRole_35'), async (req, res) => {
   try {
     const { applyId, ruleId, auditState, auditCode, auditRemark, auditComment, comment } = req.body
     const targetId = String(ruleId || applyId || '')
     if (!targetId) {
-      return res.status(400).json(errorResponse('缺少待审核规则ID'))
+      return res.status(400).json(errorResponse('缺少待审核规则ID', 400))
     }
 
     const operator = resolveRequestUser(req)
+    const role = resolveRequestRole(req)
     // 前端审核操作：1-审核通过, 2-驳回
     const rawState = Number(auditState ?? auditCode)
     const isPass = rawState === 1
-    const finalState = isPass ? 1 : 2
-    const memo = auditRemark || auditComment || comment || (isPass ? '同意抽取申请' : '驳回抽取申请')
+    const memo = auditRemark || auditComment || comment || (isPass ? '通过' : '不通过')
 
-    // 查出关联的 realRuleId 与 projectId
+    // 查出关联的 realRuleId、projectId 与当前审批状态/节点
     let actualRuleId = targetId
     let actualProjectId = ''
+    let currentAuditState: number | null = null
+    let currentAuditStep = 0
 
     const [ruleRows] = await pool.query<RowDataPacket[]>(
-      `SELECT CAST(id AS CHAR) as ruleId, CAST(project_id AS CHAR) as projectId FROM extract_rule WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+      `SELECT CAST(id AS CHAR) as ruleId, CAST(project_id AS CHAR) as projectId, audit_state as auditState, COALESCE(audit_step, 0) as auditStep
+       FROM extract_rule WHERE CAST(id AS CHAR) = ? LIMIT 1`,
       [targetId]
     )
     if (ruleRows.length > 0) {
       actualRuleId = ruleRows[0].ruleId
       actualProjectId = ruleRows[0].projectId
+      currentAuditState = Number(ruleRows[0].auditState)
+      currentAuditStep = Number(ruleRows[0].auditStep)
     } else {
       const [snapRows] = await pool.query<RowDataPacket[]>(
         `SELECT CAST(id AS CHAR) as applyId, CAST(rule_id AS CHAR) as ruleId, CAST(project_id AS CHAR) as projectId
@@ -2534,53 +2621,161 @@ router.post('/extractRuleAudit/audit', requireRoles('sck', 'IdentityRole_34'), a
          ORDER BY id DESC LIMIT 1`,
         [targetId, targetId, targetId]
       )
-      actualRuleId = snapRows[0]?.ruleId || targetId
-      actualProjectId = snapRows[0]?.projectId || ''
+      if (snapRows.length > 0) {
+        actualRuleId = snapRows[0].ruleId
+        actualProjectId = snapRows[0].projectId || ''
+        const [r2] = await pool.query<RowDataPacket[]>(
+          `SELECT audit_state as auditState, COALESCE(audit_step, 0) as auditStep
+           FROM extract_rule WHERE CAST(id AS CHAR) = ? LIMIT 1`,
+          [actualRuleId]
+        )
+        if (r2.length > 0) {
+          currentAuditState = Number(r2[0].auditState)
+          currentAuditStep = Number(r2[0].auditStep)
+        }
+      }
     }
 
-    // 1. 更新 extract_rule 表 (1: 审批通过, 2: 审批未通过)
+    if (currentAuditState === null) {
+      return res.status(404).json(errorResponse('未找到对应的抽取申请记录', 404))
+    }
+
+    if (currentAuditState !== 0) {
+      return res.status(400).json(errorResponse('当前抽取申请不在待审批状态，请勿重复审核', 400))
+    }
+
+    if (currentAuditStep !== 1 && currentAuditStep !== 2) {
+      return res.status(400).json(errorResponse('当前审批节点异常，无法处理', 400))
+    }
+
+    // 严格校验当前角色与审批节点匹配（1=审查科一级, 2=评审中心二级, admin均可操作）
+    if (currentAuditStep === 1 && !role.isSck && !role.isAdmin) {
+      return res.status(403).json(errorResponse('当前申请处于审查科一级审批阶段，评审中心无权提前审核', 403))
+    }
+    if (currentAuditStep === 2 && !role.isPszx && !role.isAdmin) {
+      return res.status(403).json(errorResponse('当前申请已流转至评审中心二级审批，审查科无权重复审核', 403))
+    }
+
+    const auditRecordId = nextAuditRecordId()
+    const stepLabel = currentAuditStep === 1 ? '审查科' : '评审中心'
+
+    if (isPass && currentAuditStep === 1) {
+      // 一级（审查科）通过 -> 流转至二级（评审中心），audit_state 保持 0，不解锁抽取
+      await pool.query(
+        `UPDATE extract_rule SET audit_state = 0, audit_step = 2, last_update_time = NOW()
+         WHERE CAST(id AS CHAR) = ?`,
+        [actualRuleId]
+      )
+
+      await pool.query(
+        `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_step, audit_comment, audit_user_id, audit_user_name, audit_time)
+         VALUES (?, ?, '处理审批', 0, 1, ?, ?, ?, NOW())`,
+        [auditRecordId, actualRuleId, memo, operator.id, operator.name]
+      )
+
+      if (actualProjectId) {
+        const opId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
+        try {
+          await pool.query(
+            `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, incident, content)
+             VALUES (?, ?, NOW(), ?, ?, 1, ?)`,
+            [opId, actualProjectId, operator.id, operator.name, `审查科一级审核通过抽取规则（已流转至评审中心二级审批）：${memo}`]
+          )
+        } catch (opErr) {
+          console.error('写入审核操作日志到 project_operator 失败:', opErr)
+        }
+      }
+
+      return res.json(successResponse({ auditState: 0, auditStep: 2 }, '审查科一级审批已通过，已流转至评审中心二级审批！'))
+    }
+
+    if (isPass && currentAuditStep === 2) {
+      // 二级（评审中心）通过 -> 终态 audit_state = 1, audit_step = 0，解锁抽取
+      await pool.query(
+        `UPDATE extract_rule SET audit_state = 1, audit_step = 0, last_update_time = NOW()
+         WHERE CAST(id AS CHAR) = ?`,
+        [actualRuleId]
+      )
+
+      await pool.query(
+        `UPDATE extract_rule_apply_snapshot SET audit_state = 1
+         WHERE CAST(id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ?`,
+        [targetId, actualRuleId]
+      ).catch(() => {})
+
+      await pool.query(
+        `UPDATE extract_rule_snapshot SET audit_state = 1
+         WHERE CAST(rule_id AS CHAR) = ?`,
+        [actualRuleId]
+      ).catch(() => {})
+
+      await pool.query(
+        `UPDATE extract_rule_group SET extracting_state = 10, last_update_time = NOW()
+         WHERE CAST(rule_id AS CHAR) = ? AND extract_state = 0`,
+        [actualRuleId]
+      ).catch(() => {})
+
+      await pool.query(
+        `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_step, audit_comment, audit_user_id, audit_user_name, audit_time)
+         VALUES (?, ?, '处理审批', 0, 2, ?, ?, ?, NOW())`,
+        [auditRecordId, actualRuleId, memo, operator.id, operator.name]
+      )
+
+      if (actualProjectId) {
+        const opId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
+        try {
+          await pool.query(
+            `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, incident, content)
+             VALUES (?, ?, NOW(), ?, ?, 1, ?)`,
+            [opId, actualProjectId, operator.id, operator.name, `评审中心二级审核通过抽取规则（已解锁进入专家抽取）：${memo}`]
+          )
+        } catch (opErr) {
+          console.error('写入审核操作日志到 project_operator 失败:', opErr)
+        }
+      }
+
+      return res.json(successResponse({ auditState: 1, auditStep: 0 }, '评审中心二级审批已通过，已解锁进入专家抽取！'))
+    }
+
+    // 任一级驳回 -> audit_state = 2, audit_step = 0，直接打回立项人重提
     await pool.query(
-      `UPDATE extract_rule SET audit_state = ?, last_update_time = NOW()
-       WHERE CAST(id AS CHAR) = ? OR (CAST(project_id AS CHAR) = ? AND event_type = 1)`,
-      [finalState, actualRuleId, actualProjectId]
+      `UPDATE extract_rule SET audit_state = 2, audit_step = 0, last_update_time = NOW()
+       WHERE CAST(id AS CHAR) = ?`,
+      [actualRuleId]
     )
 
-    // 2. 更新 extract_rule_apply_snapshot 与 extract_rule_snapshot 表
     await pool.query(
-      `UPDATE extract_rule_apply_snapshot SET audit_state = ?
+      `UPDATE extract_rule_apply_snapshot SET audit_state = 2
        WHERE CAST(id AS CHAR) = ? OR CAST(rule_id AS CHAR) = ?`,
-      [finalState, targetId, actualRuleId]
+      [targetId, actualRuleId]
     ).catch(() => {})
 
     await pool.query(
-      `UPDATE extract_rule_snapshot SET audit_state = ?
+      `UPDATE extract_rule_snapshot SET audit_state = 2
        WHERE CAST(rule_id AS CHAR) = ?`,
-      [finalState, actualRuleId]
+      [actualRuleId]
     ).catch(() => {})
 
-    // 3. 记录审批流水 audit_record (audit_result: 1通过, 0不通过)
-    const auditRecordId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
     await pool.query(
-      `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_comment, audit_user_id, audit_user_name, audit_time)
-       VALUES (?, ?, '审查科抽取规则审批', ?, ?, ?, ?, NOW())`,
-      [auditRecordId, actualRuleId, isPass ? 1 : 0, memo, operator.id, operator.name]
+      `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_step, audit_comment, audit_user_id, audit_user_name, audit_time)
+       VALUES (?, ?, '处理审批', 1, ?, ?, ?, ?, NOW())`,
+      [auditRecordId, actualRuleId, currentAuditStep, memo, operator.id, operator.name]
     )
 
-    // 同步向 project_operator 写入一条审核操作记录
     if (actualProjectId) {
       const opId = String(Date.now()) + Math.floor(1000 + Math.random() * 9000)
       try {
         await pool.query(
           `INSERT INTO project_operator (id, project_id, operator_time, operator_id, operator_name, incident, content)
            VALUES (?, ?, NOW(), ?, ?, 1, ?)`,
-          [opId, actualProjectId, operator.id, operator.name, `审查科${isPass ? '审核通过' : '驳回'}抽取规则：${memo}`]
+          [opId, actualProjectId, operator.id, operator.name, `${stepLabel}驳回抽取规则：${memo}`]
         )
       } catch (opErr) {
         console.error('写入审核操作日志到 project_operator 失败:', opErr)
       }
     }
 
-    res.json(successResponse(null, isPass ? '抽取申请审批已通过！' : '抽取申请已被驳回！'))
+    res.json(successResponse({ auditState: 2, auditStep: 0 }, '抽取申请已被驳回！'))
   } catch (error: any) {
     res.status(500).json(errorResponse(error.message))
   }

@@ -2658,6 +2658,11 @@ router.post('/extractRuleAudit/audit', requireRoles('sck', 'IdentityRole_34', 'p
 
     const auditRecordId = nextAuditRecordId()
     const stepLabel = currentAuditStep === 1 ? '审查科' : '评审中心'
+    const auditUserName = operator.name && operator.name.includes(stepLabel)
+      ? operator.name
+      : (role.isActualAdmin && !role.isAdmin
+        ? stepLabel
+        : (operator.name ? `${stepLabel}（${operator.name}）` : stepLabel))
 
     if (isPass && currentAuditStep === 1) {
       // 一级（审查科）通过 -> 流转至二级（评审中心），audit_state 保持 0，不解锁抽取
@@ -2670,7 +2675,7 @@ router.post('/extractRuleAudit/audit', requireRoles('sck', 'IdentityRole_34', 'p
       await pool.query(
         `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_step, audit_comment, audit_user_id, audit_user_name, audit_time)
          VALUES (?, ?, '处理审批', 0, 1, ?, ?, ?, NOW())`,
-        [auditRecordId, actualRuleId, memo, operator.id, operator.name]
+        [auditRecordId, actualRuleId, memo, operator.id, auditUserName]
       )
 
       if (actualProjectId) {
@@ -2718,7 +2723,7 @@ router.post('/extractRuleAudit/audit', requireRoles('sck', 'IdentityRole_34', 'p
       await pool.query(
         `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_step, audit_comment, audit_user_id, audit_user_name, audit_time)
          VALUES (?, ?, '处理审批', 0, 2, ?, ?, ?, NOW())`,
-        [auditRecordId, actualRuleId, memo, operator.id, operator.name]
+        [auditRecordId, actualRuleId, memo, operator.id, auditUserName]
       )
 
       if (actualProjectId) {
@@ -2759,7 +2764,7 @@ router.post('/extractRuleAudit/audit', requireRoles('sck', 'IdentityRole_34', 'p
     await pool.query(
       `INSERT INTO audit_record (id, business_id, task_name, audit_result, audit_step, audit_comment, audit_user_id, audit_user_name, audit_time)
        VALUES (?, ?, '处理审批', 1, ?, ?, ?, ?, NOW())`,
-      [auditRecordId, actualRuleId, currentAuditStep, memo, operator.id, operator.name]
+      [auditRecordId, actualRuleId, currentAuditStep, memo, operator.id, auditUserName]
     )
 
     if (actualProjectId) {

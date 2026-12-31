@@ -89,20 +89,35 @@ export interface ResolvedRole {
   roleKey: string
   roleId: string
   isAdmin: boolean
+  isActualAdmin: boolean
   isSck: boolean
   isPszx: boolean
 }
 
+const mapHeaderToRole = (rawHeader: string): { roleKey: string; roleId: string } => {
+  const val = rawHeader.trim()
+  if (!val) return { roleKey: '', roleId: '' }
+  if (val === 'IdentityRole_Admin' || val === 'admin') return { roleKey: 'admin', roleId: 'IdentityRole_Admin' }
+  if (val === 'IdentityRole_33' || val === 'lxr') return { roleKey: 'lxr', roleId: 'IdentityRole_33' }
+  if (val === 'IdentityRole_34' || val === 'sck') return { roleKey: 'sck', roleId: 'IdentityRole_34' }
+  if (val === 'IdentityRole_35' || val === 'pszx') return { roleKey: 'pszx', roleId: 'IdentityRole_35' }
+  if (val === 'IdentityRole_36' || val === 'zjgly') return { roleKey: 'zjgly', roleId: 'IdentityRole_36' }
+  return { roleKey: '', roleId: val }
+}
+
 /**
- * 从请求头（req.user / Bearer Token / identityRole）解析当前角色信息，供列表过滤与审批节点鉴权复用
+ * 从请求头（req.user / Bearer Token / identityRole）解析当前有效角色信息，供列表过滤与审批节点鉴权复用。
+ * 当超级管理员（admin）在前端切换具体业务角色（如 IdentityRole_34 / IdentityRole_35）时，
+ * 优先按切换后的业务角色作为有效视角（isAdmin = false，isActualAdmin = true），确保审批列表隔离与节点校验严格生效；
+ * 仅当未传业务 identityRole 或显式为 IdentityRole_Admin/admin 时保持管理员全量视角。
  */
 export const resolveRequestRole = (req: Request): ResolvedRole => {
-  let currentRoleKey = ''
-  let currentRoleId = ''
+  let jwtRoleKey = ''
+  let jwtRoleId = ''
 
   if (req.user) {
-    currentRoleKey = req.user.roleKey || ''
-    currentRoleId = req.user.roleId || ''
+    jwtRoleKey = req.user.roleKey || ''
+    jwtRoleId = req.user.roleId || ''
   } else {
     const authHeader = req.headers['authorization']
     const token = authHeader && authHeader.split(' ')[1]
@@ -110,31 +125,39 @@ export const resolveRequestRole = (req: Request): ResolvedRole => {
       try {
         const decoded = jwt.verify(token, JWT_SECRET) as AuthenticatedUser
         req.user = decoded
-        currentRoleKey = decoded.roleKey || ''
-        currentRoleId = decoded.roleId || ''
+        jwtRoleKey = decoded.roleKey || ''
+        jwtRoleId = decoded.roleId || ''
       } catch {
         // Token 无效或过期
       }
     }
   }
 
-  if (!currentRoleId) {
-    currentRoleId = String(req.headers['identityrole'] || '')
-    if (currentRoleId === 'IdentityRole_Admin') currentRoleKey = 'admin'
-    else if (currentRoleId === 'IdentityRole_33') currentRoleKey = 'lxr'
-    else if (currentRoleId === 'IdentityRole_34') currentRoleKey = 'sck'
-    else if (currentRoleId === 'IdentityRole_35') currentRoleKey = 'pszx'
-    else if (currentRoleId === 'IdentityRole_36') currentRoleKey = 'zjgly'
+  const headerMapped = mapHeaderToRole(String(req.headers['identityrole'] || ''))
+  const jwtIsAdmin = jwtRoleKey === 'admin' || jwtRoleId === 'IdentityRole_Admin'
+
+  let effectiveRoleKey = jwtRoleKey
+  let effectiveRoleId = jwtRoleId
+
+  if (jwtIsAdmin && headerMapped.roleKey && headerMapped.roleKey !== 'admin') {
+    // 超级管理员显式切换了具体业务角色视角
+    effectiveRoleKey = headerMapped.roleKey
+    effectiveRoleId = headerMapped.roleId
+  } else if (!effectiveRoleId && !effectiveRoleKey) {
+    effectiveRoleKey = headerMapped.roleKey
+    effectiveRoleId = headerMapped.roleId
   }
 
-  const isAdmin = currentRoleKey === 'admin' || currentRoleId === 'IdentityRole_Admin'
-  const isSck = currentRoleKey === 'sck' || currentRoleId === 'IdentityRole_34'
-  const isPszx = currentRoleKey === 'pszx' || currentRoleId === 'IdentityRole_35'
+  const isAdmin = effectiveRoleKey === 'admin' || effectiveRoleId === 'IdentityRole_Admin'
+  const isActualAdmin = jwtIsAdmin || isAdmin
+  const isSck = effectiveRoleKey === 'sck' || effectiveRoleId === 'IdentityRole_34'
+  const isPszx = effectiveRoleKey === 'pszx' || effectiveRoleId === 'IdentityRole_35'
 
   return {
-    roleKey: currentRoleKey,
-    roleId: currentRoleId,
+    roleKey: effectiveRoleKey,
+    roleId: effectiveRoleId,
     isAdmin,
+    isActualAdmin,
     isSck,
     isPszx
   }
@@ -148,10 +171,10 @@ export const resolveRequestRole = (req: Request): ResolvedRole => {
  */
 export const requireRoles = (...allowedRoles: string[]) => {
   return (req: Request, res: Response, next: NextFunction) => {
-    const { roleKey: currentRoleKey, roleId: currentRoleId, isAdmin } = resolveRequestRole(req)
+    const { roleKey: currentRoleKey, roleId: currentRoleId, isActualAdmin } = resolveRequestRole(req)
 
     // 超级管理员全权放行
-    if (isAdmin) {
+    if (isActualAdmin) {
       return next()
     }
 

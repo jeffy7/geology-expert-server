@@ -113,11 +113,12 @@ export async function initRbacDatabase() {
     }
 
     // 5. 初始化内置角色的初始可见菜单关联（内部隐藏页面由父级菜单授权自动放行）
+    // admin 排除 381（专家抽取记录->抽取管理），避免与专家抽取管理->抽取管理（31/311）重复展示
     const roleMenuMap: Record<string, number[]> = {
-      admin: getVisibleMenuIds(MASTER_MENU_TREE),
+      admin: getVisibleMenuIds(MASTER_MENU_TREE).filter((id) => id !== 381),
       lxr: [1, 2, 21, 3, 31, 311, 32, 33, 331],
       sck: [1, 4, 41],
-      pszx: [1, 38, 312, 3, 31, 311, 4, 41],
+      pszx: [1, 38, 381, 312, 4, 41],
       zjgly: [1, 50, 51, 52, 53, 54, 55, 56, 57, 70, 71, 80, 81, 90, 91]
     }
 

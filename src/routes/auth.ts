@@ -369,18 +369,18 @@ router.get('/identity/identityRoleMenuList', async (req, res) => {
       }
     )
   } else if (identityRole === 'IdentityRole_35') {
-    // 评审中心 (pszx) - 1:1 对齐 HAR 与真实截屏
+    // 评审中心 (pszx) - 1:1 对齐 HAR 与真实截屏（与 masterMenus.ts 保持一致）
     menus.push(
       {
-        id: 31,
+        id: 38,
         name: 'ExpertExtractionRecord',
         path: '/expertExtractionRecord',
         redirect: '/expertExtract/extract/list',
-        meta: { title: '专家抽取记录', icon: 'UserFilled' },
+        meta: { title: '专家抽取记录', icon: 'Document' },
         children: [
           {
-            id: 311,
-            name: 'ExtractList',
+            id: 381,
+            name: 'RecordExtractList',
             path: '/expertExtract/extract/list',
             component: 'extract/list',
             meta: { title: '抽取管理' }
@@ -393,48 +393,41 @@ router.get('/identity/identityRoleMenuList', async (req, res) => {
             meta: { title: '项目补抽' }
           },
           {
-            id: 313,
-            name: 'ExtractDetail',
+            id: 382,
+            name: 'RecordExtractDetail',
             path: '/expertExtract/extract/detail',
             component: 'extract/detail',
-            meta: { title: '抽取详情', hidden: true }
+            meta: { title: '抽取详情查看', hidden: true, activeMenu: '/expertExtract/extract/list' }
           },
           {
             id: 314,
             name: 'SupplementDetail',
             path: '/expertExtract/supplement/detail',
             component: 'extract/supplementDetail',
-            meta: { title: '项目补抽详情', hidden: true }
-          },
-          {
-            id: 315,
-            name: 'ExtractExecute',
-            path: '/expertExtract/extract/extract',
-            component: 'extract/detail',
-            meta: { title: '专家抽取执行', hidden: true }
+            meta: { title: '项目补抽详情', hidden: true, activeMenu: '/expertExtract/supplement/list' }
           }
         ]
       },
       {
-        id: 32,
-        name: 'ExtractionAndApproval',
+        id: 4,
+        name: 'Supervision',
         path: '/supervision',
         redirect: '/supervision/jurySelection',
         meta: { title: '抽取审批管理', icon: 'Checked' },
         children: [
           {
-            id: 321,
+            id: 41,
             name: 'JurySelection',
             path: 'jurySelection',
             component: 'supervision/jurySelection',
             meta: { title: '评委抽取审批' }
           },
           {
-            id: 322,
+            id: 42,
             name: 'AuditAndCheck',
             path: '/auditAndCheck',
             component: 'supervision/auditAndCheck',
-            meta: { title: '审核查看', hidden: true }
+            meta: { title: '审核查看', hidden: true, activeMenu: '/supervision/jurySelection' }
           }
         ]
       }
@@ -638,7 +631,19 @@ router.get('/identity/identityRoleMenuList', async (req, res) => {
           { id: 37, name: 'ExtractApplication', path: 'extract/application', component: 'extract/application', meta: { title: '抽取申请', hidden: true } }
         ]
       },
-      // 3. 抽取审批管理
+      // 3. 专家抽取记录与补抽
+      {
+        id: 38,
+        name: 'ExpertExtractionRecord',
+        path: '/expertExtractionRecord',
+        redirect: '/expertExtract/extract/list',
+        meta: { title: '专家抽取记录', icon: 'Document' },
+        children: [
+          { id: 312, name: 'SupplementList', path: '/expertExtract/supplement/list', component: 'extract/supplementList', meta: { title: '项目补抽' } },
+          { id: 314, name: 'SupplementDetail', path: '/expertExtract/supplement/detail', component: 'extract/supplementDetail', meta: { title: '项目补抽详情', hidden: true, activeMenu: '/expertExtract/supplement/list' } }
+        ]
+      },
+      // 4. 抽取审批管理
       {
         id: 4,
         name: 'Supervision',
@@ -647,19 +652,7 @@ router.get('/identity/identityRoleMenuList', async (req, res) => {
         meta: { title: '抽取审批管理', icon: 'Checked' },
         children: [
           { id: 41, name: 'JurySelection', path: 'jurySelection', component: 'supervision/jurySelection', meta: { title: '评委抽取审批' } },
-          { id: 42, name: 'AuditAndCheck', path: '/auditAndCheck', component: 'supervision/auditAndCheck', meta: { title: '审核查看', hidden: true } }
-        ]
-      },
-      // 4. 专家抽取记录与补抽
-      {
-        id: 31,
-        name: 'ExpertExtractionRecord',
-        path: '/expertExtractionRecord',
-        redirect: '/expertExtract/supplement/list',
-        meta: { title: '专家抽取记录', icon: 'Document' },
-        children: [
-          { id: 312, name: 'SupplementList', path: '/expertExtract/supplement/list', component: 'extract/supplementList', meta: { title: '项目补抽' } },
-          { id: 314, name: 'SupplementDetail', path: '/expertExtract/supplement/detail', component: 'extract/supplementDetail', meta: { title: '项目补抽详情', hidden: true } }
+          { id: 42, name: 'AuditAndCheck', path: '/auditAndCheck', component: 'supervision/auditAndCheck', meta: { title: '审核查看', hidden: true, activeMenu: '/supervision/jurySelection' } }
         ]
       },
       // 5. 专家库管理

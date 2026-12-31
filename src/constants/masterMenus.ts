@@ -8,6 +8,7 @@ export interface ServerMenuItem {
     title: string
     icon?: string
     hidden?: boolean
+    activeMenu?: string
   }
   children?: ServerMenuItem[]
 }
@@ -60,12 +61,26 @@ export const MASTER_MENU_TREE: ServerMenuItem[] = [
         children: [{ id: 331, name: 'PreExtractList', path: 'list', component: 'extract/preList', meta: { title: '预抽取列表' } }]
       },
       { id: 34, name: 'PreExtractPreview', path: 'preExtract/preview', component: 'extract/prePreview', meta: { title: '预查条件与回避设置', hidden: true } },
-      { id: 35, name: 'ExtractDetail', path: 'extract/detail', component: 'extract/detail', meta: { title: '抽取详情查看', hidden: true } },
+      { id: 35, name: 'ExtractDetail', path: 'extract/detail', component: 'extract/detail', meta: { title: '抽取详情查看', hidden: true, activeMenu: '/expertExtract/extract/list' } },
       { id: 36, name: 'ExtractExecute', path: 'extract/extract', component: 'extract/extract', meta: { title: '执行抽取', hidden: true } },
       { id: 37, name: 'ExtractApplication', path: 'extract/application', component: 'extract/application', meta: { title: '抽取申请录入', hidden: true } }
     ]
   },
-  // 3. 抽取审批管理
+  // 3. 专家抽取记录（置于抽取审批管理之前，1:1 对齐评审中心原版菜单顺序）
+  {
+    id: 38,
+    name: 'ExpertExtractionRecord',
+    path: '/expertExtractionRecord',
+    redirect: '/expertExtract/extract/list',
+    meta: { title: '专家抽取记录', icon: 'Document' },
+    children: [
+      { id: 381, name: 'RecordExtractList', path: '/expertExtract/extract/list', component: 'extract/list', meta: { title: '抽取管理' } },
+      { id: 312, name: 'SupplementList', path: '/expertExtract/supplement/list', component: 'extract/supplementList', meta: { title: '项目补抽' } },
+      { id: 382, name: 'RecordExtractDetail', path: '/expertExtract/extract/detail', component: 'extract/detail', meta: { title: '抽取详情查看', hidden: true, activeMenu: '/expertExtract/extract/list' } },
+      { id: 314, name: 'SupplementDetail', path: '/expertExtract/supplement/detail', component: 'extract/supplementDetail', meta: { title: '项目补抽详情', hidden: true, activeMenu: '/expertExtract/supplement/list' } }
+    ]
+  },
+  // 4. 抽取审批管理
   {
     id: 4,
     name: 'Supervision',
@@ -74,19 +89,7 @@ export const MASTER_MENU_TREE: ServerMenuItem[] = [
     meta: { title: '抽取审批管理', icon: 'Checked' },
     children: [
       { id: 41, name: 'JurySelection', path: 'jurySelection', component: 'supervision/jurySelection', meta: { title: '评委抽取审批' } },
-      { id: 42, name: 'AuditAndCheck', path: '/auditAndCheck', component: 'supervision/auditAndCheck', meta: { title: '审核查看', hidden: true } }
-    ]
-  },
-  // 4. 专家抽取记录与补抽
-  {
-    id: 38,
-    name: 'ExpertExtractionRecord',
-    path: '/expertExtractionRecord',
-    redirect: '/expertExtract/supplement/list',
-    meta: { title: '专家抽取记录', icon: 'Document' },
-    children: [
-      { id: 312, name: 'SupplementList', path: '/expertExtract/supplement/list', component: 'extract/supplementList', meta: { title: '项目补抽' } },
-      { id: 314, name: 'SupplementDetail', path: '/expertExtract/supplement/detail', component: 'extract/supplementDetail', meta: { title: '项目补抽详情', hidden: true } }
+      { id: 42, name: 'AuditAndCheck', path: '/auditAndCheck', component: 'supervision/auditAndCheck', meta: { title: '审核查看', hidden: true, activeMenu: '/supervision/jurySelection' } }
     ]
   },
   // 5. 专家库管理

@@ -281,6 +281,48 @@ router.get('/extractRule/getPreRuleInfoByPid', async (req, res) => {
   }
 })
 
+// 辅助函数：解析或复用项目的正式抽取规则 ID（event_type = 1），避免未传 ruleId 或无效 ruleId 时重复建行
+const resolveEffectiveRuleId = async (
+  projectId: string | number,
+  inputRuleId?: any
+): Promise<{ ruleId: string; existingAuditState: number | null }> => {
+  const trimmedInput = inputRuleId !== undefined && inputRuleId !== null ? String(inputRuleId).trim() : ''
+  if (trimmedInput) {
+    const [existingById] = await pool.query<RowDataPacket[]>(
+      `SELECT CAST(id AS CHAR) as id, audit_state as auditState FROM extract_rule WHERE id = ? LIMIT 1`,
+      [trimmedInput]
+    )
+    if (existingById.length > 0) {
+      return {
+        ruleId: existingById[0].id,
+        existingAuditState:
+          existingById[0].auditState !== null && existingById[0].auditState !== undefined
+            ? Number(existingById[0].auditState)
+            : null
+      }
+    }
+  }
+
+  const [existingByProject] = await pool.query<RowDataPacket[]>(
+    `SELECT CAST(id AS CHAR) as id, audit_state as auditState
+     FROM extract_rule
+     WHERE project_id = ? AND event_type = 1
+     ORDER BY id DESC LIMIT 1`,
+    [projectId]
+  )
+  if (existingByProject.length > 0) {
+    return {
+      ruleId: existingByProject[0].id,
+      existingAuditState:
+        existingByProject[0].auditState !== null && existingByProject[0].auditState !== undefined
+          ? Number(existingByProject[0].auditState)
+          : null
+    }
+  }
+
+  return { ruleId: String(Date.now()), existingAuditState: null }
+}
+
 // 辅助函数：校验抽取规则当前状态是否允许编辑/暂存/送审（对齐 RuleManagerImpl.updateRule）
 const assertRuleEditable = async (effectiveRuleId: string): Promise<string | null> => {
   const [existingRules] = await pool.query<RowDataPacket[]>(
@@ -343,7 +385,7 @@ router.post('/extractRule/save', requireRoles('lxr', 'IdentityRole_33'), async (
       return res.status(400).json(errorResponse('必须提供项目ID (projectId)'))
     }
 
-    const effectiveRuleId = String(ruleId || Date.now())
+    const { ruleId: effectiveRuleId, existingAuditState } = await resolveEffectiveRuleId(projectId, ruleId)
 
     // 状态机保护：已进入抽取 / 待审核中 / 已审核通过，均禁止覆盖为草稿
     const stateErr = await assertRuleEditable(effectiveRuleId)
@@ -353,11 +395,11 @@ router.post('/extractRule/save', requireRoles('lxr', 'IdentityRole_33'), async (
 
     const { method: extractMethod, code: methodCode } = normalizeExtractMethod(rawExtractMethod)
 
-    // 1. 确保 extract_rule 存在，更新为草稿状态 audit_state = -1 (未提交)
+    // 1. 确保 extract_rule 存在：仅新建时写入 audit_state = -1，更新已有记录时不覆盖 audit_state（对齐 RuleAuditApplyManagerImpl.java:82）
     await pool.query(
       `INSERT INTO extract_rule (id, project_id, event_type, audit_state, extract_state, insert_time)
        VALUES (?, ?, 1, -1, 0, NOW())
-       ON DUPLICATE KEY UPDATE audit_state = -1, last_update_time = NOW()`,
+       ON DUPLICATE KEY UPDATE last_update_time = NOW()`,
       [effectiveRuleId, projectId]
     )
 
@@ -501,7 +543,7 @@ router.post('/extractRule/save', requireRoles('lxr', 'IdentityRole_33'), async (
     res.json(successResponse({
       ruleId: effectiveRuleId,
       projectId,
-      auditState: -1
+      auditState: existingAuditState ?? -1
     }, '抽取申请草稿暂存成功！'))
   } catch (error: any) {
     console.error('暂存草稿失败:', error)
@@ -553,7 +595,7 @@ router.post('/extractRule/submitAudit', requireRoles('lxr', 'IdentityRole_33'), 
       return res.status(400).json(errorResponse('抽取专家总人数不能为空！', 400))
     }
 
-    const effectiveRuleId = String(ruleId || Date.now())
+    const { ruleId: effectiveRuleId } = await resolveEffectiveRuleId(projectId, ruleId)
 
     // 0. 状态机保护（对齐 RuleManagerImpl.updateRule）
     const stateErr = await assertRuleEditable(effectiveRuleId)
@@ -2295,10 +2337,16 @@ router.get('/extractRuleAudit/getInfo', async (req, res) => {
       return res.status(400).json(errorResponse('必须提供 applyId 或 ruleId'))
     }
 
-    const [snapshots] = await pool.query<RowDataPacket[]>(
-      `SELECT * FROM extract_rule_snapshot WHERE rule_id = ? ORDER BY id DESC LIMIT 1`,
+    let [snapshots] = await pool.query<RowDataPacket[]>(
+      `SELECT * FROM extract_rule_snapshot WHERE rule_id = ? AND audit_state >= 0 ORDER BY id DESC LIMIT 1`,
       [targetId]
     )
+    if (!snapshots || snapshots.length === 0) {
+      ;[snapshots] = await pool.query<RowDataPacket[]>(
+        `SELECT * FROM extract_rule_snapshot WHERE rule_id = ? ORDER BY id DESC LIMIT 1`,
+        [targetId]
+      )
+    }
 
     if (snapshots && snapshots.length > 0) {
       const snap = snapshots[0]
